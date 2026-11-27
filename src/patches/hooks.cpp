@@ -1728,7 +1728,7 @@ void InstallHooks(Core::Module& eboot, const Config& config) {
         detours.emplace_back(0x800f0, reinterpret_cast<const void*>(PrepareGrappleRelease));
         detours.emplace_back(0x5f920, reinterpret_cast<const void*>(RebaseGrappleRelease));
     }
-    if (config.nvidia_reflex) {
+    {
         constexpr u8 input[]{0x55, 0x48, 0x89, 0xe5, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x53, 0x50};
         original_input_update = reinterpret_cast<InputUpdate>(PrepareTrampoline(0x1eec40, input));
         detours.emplace_back(0x1eec40, reinterpret_cast<const void*>(UpdateInput));

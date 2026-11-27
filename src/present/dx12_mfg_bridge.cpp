@@ -187,7 +187,6 @@ struct Dx12MfgBridge::Impl {
     ID3D12CommandQueue* d3d_queue = nullptr;
     ID3D12CommandAllocator* cmd_alloc[2]{};
     ID3D12GraphicsCommandList* cmd_list = nullptr;
-    ID3D12DescriptorHeap* xefg_heap = nullptr;
     IDXGISwapChain3* swapchain = nullptr;
     ID3D12Resource* sc_backbuffers[3]{};
 
@@ -219,15 +218,18 @@ struct Dx12MfgBridge::Impl {
     decltype(&xefgSwapChainD3D12InitFromSwapChainDesc) fn_fg_init_desc = nullptr;
     decltype(&xefgSwapChainD3D12GetSwapChainPtr) fn_fg_get_sc = nullptr;
     decltype(&xefgSwapChainD3D12TagFrameResource) fn_fg_tag_res = nullptr;
-    decltype(&xefgSwapChainD3D12SetDescriptorHeap) fn_fg_set_heap = nullptr;
+    decltype(&xefgSwapChainD3D12GetInitializationParameters) fn_fg_get_init = nullptr;
     decltype(&xefgSwapChainTagFrameConstants) fn_fg_tag_const = nullptr;
     decltype(&xefgSwapChainSetEnabled) fn_fg_set_enabled = nullptr;
     decltype(&xefgSwapChainSetPresentId) fn_fg_set_pid = nullptr;
     decltype(&xefgSwapChainSetNumInterpolatedFrames) fn_fg_set_num_interp = nullptr;
     decltype(&xefgSwapChainSetUiCompositionState) fn_fg_set_ui_state = nullptr;
     decltype(&xefgSwapChainSetLatencyReduction) fn_fg_set_xell = nullptr;
+    decltype(&xefgSwapChainSetLoggingCallback) fn_fg_set_log = nullptr;
     decltype(&xefgSwapChainGetLastPresentStatus) fn_fg_last_status = nullptr;
     decltype(&xefgSwapChainDestroy) fn_fg_destroy = nullptr;
+    uint32_t log_status_count = 0;
+    int last_logged_fg_result = -999999;
 
     decltype(&xellD3D12CreateContext) fn_xell_create = nullptr;
     decltype(&xellDestroyContext) fn_xell_destroy = nullptr;
@@ -251,13 +253,14 @@ struct Dx12MfgBridge::Impl {
         fn_fg_init_desc = reinterpret_cast<decltype(fn_fg_init_desc)>(GetProcAddress(xefg_dll, "xefgSwapChainD3D12InitFromSwapChainDesc"));
         fn_fg_get_sc = reinterpret_cast<decltype(fn_fg_get_sc)>(GetProcAddress(xefg_dll, "xefgSwapChainD3D12GetSwapChainPtr"));
         fn_fg_tag_res = reinterpret_cast<decltype(fn_fg_tag_res)>(GetProcAddress(xefg_dll, "xefgSwapChainD3D12TagFrameResource"));
-        fn_fg_set_heap = reinterpret_cast<decltype(fn_fg_set_heap)>(GetProcAddress(xefg_dll, "xefgSwapChainD3D12SetDescriptorHeap"));
+        fn_fg_get_init = reinterpret_cast<decltype(fn_fg_get_init)>(GetProcAddress(xefg_dll, "xefgSwapChainD3D12GetInitializationParameters"));
         fn_fg_tag_const = reinterpret_cast<decltype(fn_fg_tag_const)>(GetProcAddress(xefg_dll, "xefgSwapChainTagFrameConstants"));
         fn_fg_set_enabled = reinterpret_cast<decltype(fn_fg_set_enabled)>(GetProcAddress(xefg_dll, "xefgSwapChainSetEnabled"));
         fn_fg_set_pid = reinterpret_cast<decltype(fn_fg_set_pid)>(GetProcAddress(xefg_dll, "xefgSwapChainSetPresentId"));
         fn_fg_set_num_interp = reinterpret_cast<decltype(fn_fg_set_num_interp)>(GetProcAddress(xefg_dll, "xefgSwapChainSetNumInterpolatedFrames"));
         fn_fg_set_ui_state = reinterpret_cast<decltype(fn_fg_set_ui_state)>(GetProcAddress(xefg_dll, "xefgSwapChainSetUiCompositionState"));
         fn_fg_set_xell = reinterpret_cast<decltype(fn_fg_set_xell)>(GetProcAddress(xefg_dll, "xefgSwapChainSetLatencyReduction"));
+        fn_fg_set_log = reinterpret_cast<decltype(fn_fg_set_log)>(GetProcAddress(xefg_dll, "xefgSwapChainSetLoggingCallback"));
         fn_fg_last_status = reinterpret_cast<decltype(fn_fg_last_status)>(GetProcAddress(xefg_dll, "xefgSwapChainGetLastPresentStatus"));
         fn_fg_destroy = reinterpret_cast<decltype(fn_fg_destroy)>(GetProcAddress(xefg_dll, "xefgSwapChainDestroy"));
 
@@ -267,17 +270,17 @@ struct Dx12MfgBridge::Impl {
             return false;
         }
 
-        if (enable_xell) {
-            xell_dll = LoadLibraryExW(L"libxell.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-            if (!xell_dll) xell_dll = LoadLibraryW(L"libxell.dll");
-            if (xell_dll) {
-                fn_xell_create = reinterpret_cast<decltype(fn_xell_create)>(GetProcAddress(xell_dll, "xellD3D12CreateContext"));
-                fn_xell_destroy = reinterpret_cast<decltype(fn_xell_destroy)>(GetProcAddress(xell_dll, "xellDestroyContext"));
-                fn_xell_sleep_mode = reinterpret_cast<decltype(fn_xell_sleep_mode)>(GetProcAddress(xell_dll, "xellSetSleepMode"));
-                fn_xell_sleep = reinterpret_cast<decltype(fn_xell_sleep)>(GetProcAddress(xell_dll, "xellSleep"));
-                fn_xell_marker = reinterpret_cast<decltype(fn_xell_marker)>(GetProcAddress(xell_dll, "xellAddMarkerData"));
-                fn_xell_reports = reinterpret_cast<decltype(fn_xell_reports)>(GetProcAddress(xell_dll, "xellGetFramesReports"));
-            }
+        // XeLL is required by XeSS-FG on all GPUs (SDK docs). Load it whenever XeSS-FG initializes.
+        (void)enable_xell;
+        xell_dll = LoadLibraryExW(L"libxell.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!xell_dll) xell_dll = LoadLibraryW(L"libxell.dll");
+        if (xell_dll) {
+            fn_xell_create = reinterpret_cast<decltype(fn_xell_create)>(GetProcAddress(xell_dll, "xellD3D12CreateContext"));
+            fn_xell_destroy = reinterpret_cast<decltype(fn_xell_destroy)>(GetProcAddress(xell_dll, "xellDestroyContext"));
+            fn_xell_sleep_mode = reinterpret_cast<decltype(fn_xell_sleep_mode)>(GetProcAddress(xell_dll, "xellSetSleepMode"));
+            fn_xell_sleep = reinterpret_cast<decltype(fn_xell_sleep)>(GetProcAddress(xell_dll, "xellSleep"));
+            fn_xell_marker = reinterpret_cast<decltype(fn_xell_marker)>(GetProcAddress(xell_dll, "xellAddMarkerData"));
+            fn_xell_reports = reinterpret_cast<decltype(fn_xell_reports)>(GetProcAddress(xell_dll, "xellGetFramesReports"));
         }
         return true;
     }
@@ -416,11 +419,32 @@ bool Dx12MfgBridge::Initialize(SDL_Window* window, VkInstance vk_instance, VkPhy
         return false;
     }
 
-    // Create XeSS-FG context and query descriptor heap + properties
+    // Create XeLL BEFORE XeSS-FG properties/swapchain initialization (SDK requirement)
+    if (impl_->fn_xell_create) {
+        if (impl_->fn_xell_create(impl_->d3d_dev, &impl_->xell_ctx) == XELL_RESULT_SUCCESS && impl_->xell_ctx) {
+            const xell_sleep_params_t sp{0u, 1u, 0u, 0u};
+            if (impl_->fn_xell_sleep_mode) impl_->fn_xell_sleep_mode(impl_->xell_ctx, &sp);
+            Log("Intel XeLL latency reduction active");
+        }
+    }
+
+    // Create XeSS-FG context, logging callback, and bind XeLL
     if (impl_->fn_fg_create(impl_->d3d_dev, &impl_->xefg_ctx) != XEFG_SWAPCHAIN_RESULT_SUCCESS || !impl_->xefg_ctx) {
         Log("XeSS-FG: xefgSwapChainD3D12CreateContext failed");
         Shutdown();
         return false;
+    }
+    if (impl_->fn_fg_set_log) {
+        impl_->fn_fg_set_log(
+            impl_->xefg_ctx, XEFG_SWAPCHAIN_LOGGING_LEVEL_INFO,
+            [](const char* msg, xefg_swapchain_logging_level_t lvl, void*) {
+                if (msg) Log(std::format("XeSS-FG [{}]: {}", int(lvl), msg));
+            },
+            nullptr);
+    }
+    if (impl_->xell_ctx && impl_->fn_fg_set_xell) {
+        const auto xrc = impl_->fn_fg_set_xell(impl_->xefg_ctx, impl_->xell_ctx);
+        if (xrc != XEFG_SWAPCHAIN_RESULT_SUCCESS) Log(std::format("XeSS-FG: xefgSwapChainSetLatencyReduction failed ({})", int(xrc)));
     }
 
     int w = 0, h = 0;
@@ -431,33 +455,14 @@ bool Dx12MfgBridge::Initialize(SDL_Window* window, VkInstance vk_instance, VkPhy
     const uint32_t req_interp = mult > 1u ? (mult - 1u) : 1u;
 
     xefg_swapchain_d3d12_init_params_t init_params{};
-    init_params.maxInterpolatedFrames = req_interp;
-    init_params.uiMode = XEFG_SWAPCHAIN_UI_MODE_BACKBUFFER_HUDLESS;
+    init_params.maxInterpolatedFrames = XEFG_SWAPCHAIN_USE_MAX_SUPPORTED_INTERPOLATED_FRAMES;
+    init_params.uiMode = XEFG_SWAPCHAIN_UI_MODE_AUTO;
 
     xefg_swapchain_properties_t props{};
     if (impl_->fn_fg_props &&
         impl_->fn_fg_props(impl_->xefg_ctx, &init_params, extent_.width, extent_.height, DXGI_FORMAT_B8G8R8A8_UNORM, &props) == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
-        if (props.maxSupportedInterpolations > 0 && req_interp > props.maxSupportedInterpolations) {
-            init_params.maxInterpolatedFrames = props.maxSupportedInterpolations;
-        }
-    }
-
-    const UINT heap_count = std::max(128u, props.requiredDescriptorCount);
-    const D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, heap_count, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
-    if (FAILED(impl_->d3d_dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&impl_->xefg_heap)))) {
-        Shutdown();
-        return false;
-    }
-    if (impl_->fn_fg_set_heap) impl_->fn_fg_set_heap(impl_->xefg_ctx, impl_->xefg_heap, 0);
-
-    // Optional Intel XeLL context attached to XeSS-FG
-    if (impl_->fn_xell_create) {
-        if (impl_->fn_xell_create(impl_->d3d_dev, &impl_->xell_ctx) == XELL_RESULT_SUCCESS && impl_->xell_ctx) {
-            const xell_sleep_params_t sp{0u, 1u, 0u, 0u};
-            if (impl_->fn_xell_sleep_mode) impl_->fn_xell_sleep_mode(impl_->xell_ctx, &sp);
-            if (impl_->fn_fg_set_xell) impl_->fn_fg_set_xell(impl_->xefg_ctx, impl_->xell_ctx);
-            Log("Intel XeLL latency reduction active");
-        }
+        Log(std::format("XeSS-FG capabilities: maxSupportedInterpolations={} requested={}",
+                        props.maxSupportedInterpolations, req_interp));
     }
 
     BOOL tearing = FALSE;
@@ -494,13 +499,22 @@ bool Dx12MfgBridge::Initialize(SDL_Window* window, VkInstance vk_instance, VkPhy
     }
 
     impl_->factory->MakeWindowAssociation(impl_->hwnd, DXGI_MWA_NO_ALT_ENTER);
-    if (impl_->fn_fg_set_num_interp) impl_->fn_fg_set_num_interp(impl_->xefg_ctx, init_params.maxInterpolatedFrames);
+    uint32_t active_interp = req_interp;
+    if (impl_->fn_fg_get_init) {
+        xefg_swapchain_d3d12_init_params_t applied{};
+        if (impl_->fn_fg_get_init(impl_->xefg_ctx, &applied) == XEFG_SWAPCHAIN_RESULT_SUCCESS && applied.maxInterpolatedFrames > 0) {
+            active_interp = std::min(req_interp, applied.maxInterpolatedFrames);
+        }
+    } else if (props.maxSupportedInterpolations > 0) {
+        active_interp = std::min(req_interp, props.maxSupportedInterpolations);
+    }
+    if (impl_->fn_fg_set_num_interp) impl_->fn_fg_set_num_interp(impl_->xefg_ctx, active_interp);
     if (impl_->fn_fg_set_ui_state) impl_->fn_fg_set_ui_state(impl_->xefg_ctx, XEFG_SWAPCHAIN_UI_COMPOSITION_STATE_ENABLED);
     impl_->fn_fg_set_enabled(impl_->xefg_ctx, 1u);
 
     active_ = true;
-    Log(std::format("Intel XeSS-FG (XMX MFG {}x) active on DX12 interop swapchain ({}x{})",
-                    init_params.maxInterpolatedFrames + 1u, extent_.width, extent_.height));
+    Log(std::format("Intel XeSS-FG (XMX MFG {}x, interp={}) active on DX12 interop swapchain ({}x{})",
+                    active_interp + 1u, active_interp, extent_.width, extent_.height));
     (void)vk_instance;
     return true;
 #else
@@ -526,15 +540,15 @@ void Dx12MfgBridge::Shutdown() {
         DestroySharedImage(impl_->vk_dev, impl_->motion[i]);
     }
     if (impl_->xefg_ctx && impl_->fn_fg_set_xell) impl_->fn_fg_set_xell(impl_->xefg_ctx, nullptr);
-    if (impl_->xell_ctx && impl_->fn_xell_destroy) {
-        impl_->fn_xell_destroy(impl_->xell_ctx);
-        impl_->xell_ctx = nullptr;
-    }
     impl_->ReleaseBackbuffers();
     SafeRelease(impl_->swapchain);
     if (impl_->xefg_ctx && impl_->fn_fg_destroy) {
         impl_->fn_fg_destroy(impl_->xefg_ctx);
         impl_->xefg_ctx = nullptr;
+    }
+    if (impl_->xell_ctx && impl_->fn_xell_destroy) {
+        impl_->fn_xell_destroy(impl_->xell_ctx);
+        impl_->xell_ctx = nullptr;
     }
     if (impl_->vk_dev && impl_->vk_timeline_sem) {
         vkDestroySemaphore(impl_->vk_dev, impl_->vk_timeline_sem, nullptr);
@@ -545,7 +559,6 @@ void Dx12MfgBridge::Shutdown() {
         impl_->fence_handle = nullptr;
     }
     SafeRelease(impl_->shared_fence);
-    SafeRelease(impl_->xefg_heap);
     SafeRelease(impl_->cmd_list);
     SafeRelease(impl_->cmd_alloc[0]);
     SafeRelease(impl_->cmd_alloc[1]);
@@ -766,34 +779,45 @@ bool Dx12MfgBridge::EndFrameAndPresent(VkCommandBuffer cmd, VkQueue vk_queue, Vk
         {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, .Transition = {bb.d3d, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON}},
     };
     impl_->cmd_list->ResourceBarrier(2, back_state);
-    impl_->cmd_list->Close();
-
-    ID3D12CommandList* lists[]{impl_->cmd_list};
-    impl_->d3d_queue->ExecuteCommandLists(1, lists);
 
     const uint32_t pid = uint32_t(present_id);
     const bool enable_fg = scene.valid && impl_->depth[s].d3d && impl_->motion[s].d3d;
     impl_->fn_fg_set_enabled(impl_->xefg_ctx, enable_fg ? 1u : 0u);
     if (enable_fg) {
+        D3D12_RESOURCE_BARRIER to_srv[3]{};
+        UINT srv_n = 0;
+        if (impl_->hudless[s].d3d) {
+            to_srv[srv_n++] = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                .Transition = {impl_->hudless[s].d3d, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE}};
+        }
+        to_srv[srv_n++] = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            .Transition = {impl_->depth[s].d3d, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE}};
+        to_srv[srv_n++] = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            .Transition = {impl_->motion[s].d3d, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE}};
+        impl_->cmd_list->ResourceBarrier(srv_n, to_srv);
+
         const xefg_swapchain_d3d12_resource_data_t bb_res{
             XEFG_SWAPCHAIN_RES_BACKBUFFER, XEFG_SWAPCHAIN_RV_ONLY_NOW, {0, 0}, {extent_.width, extent_.height}, nullptr, D3D12_RESOURCE_STATE_COMMON};
-        impl_->fn_fg_tag_res(impl_->xefg_ctx, nullptr, pid, &bb_res);
+        impl_->fn_fg_tag_res(impl_->xefg_ctx, impl_->cmd_list, pid, &bb_res);
 
         if (impl_->hudless[s].d3d) {
             const xefg_swapchain_d3d12_resource_data_t hud_res{
                 XEFG_SWAPCHAIN_RES_HUDLESS_COLOR, XEFG_SWAPCHAIN_RV_ONLY_NOW, {0, 0}, {extent_.width, extent_.height},
-                impl_->hudless[s].d3d, D3D12_RESOURCE_STATE_COMMON};
-            impl_->fn_fg_tag_res(impl_->xefg_ctx, nullptr, pid, &hud_res);
+                impl_->hudless[s].d3d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+            impl_->fn_fg_tag_res(impl_->xefg_ctx, impl_->cmd_list, pid, &hud_res);
         }
         const xefg_swapchain_d3d12_resource_data_t z_res{
             XEFG_SWAPCHAIN_RES_DEPTH, XEFG_SWAPCHAIN_RV_ONLY_NOW, {0, 0}, {impl_->depth[s].width, impl_->depth[s].height},
-            impl_->depth[s].d3d, D3D12_RESOURCE_STATE_COMMON};
-        impl_->fn_fg_tag_res(impl_->xefg_ctx, nullptr, pid, &z_res);
+            impl_->depth[s].d3d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        impl_->fn_fg_tag_res(impl_->xefg_ctx, impl_->cmd_list, pid, &z_res);
 
         const xefg_swapchain_d3d12_resource_data_t mv_res{
             XEFG_SWAPCHAIN_RES_MOTION_VECTOR, XEFG_SWAPCHAIN_RV_ONLY_NOW, {0, 0}, {impl_->motion[s].width, impl_->motion[s].height},
-            impl_->motion[s].d3d, D3D12_RESOURCE_STATE_COMMON};
-        impl_->fn_fg_tag_res(impl_->xefg_ctx, nullptr, pid, &mv_res);
+            impl_->motion[s].d3d, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+        impl_->fn_fg_tag_res(impl_->xefg_ctx, impl_->cmd_list, pid, &mv_res);
+
+        for (UINT i = 0; i < srv_n; ++i) std::swap(to_srv[i].Transition.StateBefore, to_srv[i].Transition.StateAfter);
+        impl_->cmd_list->ResourceBarrier(srv_n, to_srv);
 
         xefg_swapchain_frame_constant_data_t fc{};
         fc.viewMatrix[0] = fc.viewMatrix[5] = fc.viewMatrix[10] = fc.viewMatrix[15] = 1.0f;
@@ -810,11 +834,16 @@ bool Dx12MfgBridge::EndFrameAndPresent(VkCommandBuffer cmd, VkQueue vk_queue, Vk
         impl_->fn_fg_tag_const(impl_->xefg_ctx, pid, &fc);
     }
 
-    if (impl_->fn_fg_set_heap && impl_->xefg_heap) impl_->fn_fg_set_heap(impl_->xefg_ctx, impl_->xefg_heap, 0);
+    impl_->cmd_list->Close();
+    ID3D12CommandList* lists[]{impl_->cmd_list};
+    impl_->d3d_queue->ExecuteCommandLists(1, lists);
+
+    if (impl_->xell_ctx && impl_->fn_xell_marker) impl_->fn_xell_marker(impl_->xell_ctx, pid, XELL_PRESENT_START);
     impl_->fn_fg_set_pid(impl_->xefg_ctx, pid);
     const UINT sync = impl_->vsync_on ? 1u : 0u;
     const UINT flags = (!impl_->vsync_on && impl_->allow_tearing) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
     impl_->swapchain->Present(sync, flags);
+    if (impl_->xell_ctx && impl_->fn_xell_marker) impl_->fn_xell_marker(impl_->xell_ctx, pid, XELL_PRESENT_END);
 
     Telemetry t{};
     t.fg_enabled = enable_fg;
@@ -825,6 +854,12 @@ bool Dx12MfgBridge::EndFrameAndPresent(VkCommandBuffer cmd, VkQueue vk_queue, Vk
             t.fg_enabled = st.isFrameGenEnabled != 0;
             t.frames_presented = (t.fg_enabled && st.framesPresented > 0u) ? st.framesPresented : 1u;
             t.fg_result = int(st.frameGenResult);
+            if (enable_fg && (int(st.frameGenResult) != impl_->last_logged_fg_result || impl_->log_status_count < 3u)) {
+                impl_->last_logged_fg_result = int(st.frameGenResult);
+                ++impl_->log_status_count;
+                Log(std::format("XeSS-FG status: enabled={} framesPresented={} result={}",
+                                st.isFrameGenEnabled, st.framesPresented, int(st.frameGenResult)));
+            }
         }
     }
     if (impl_->xell_ctx && impl_->fn_xell_reports) {

@@ -8,6 +8,7 @@
 #include "gpu/device.h"
 #include "gpu/gpu_thread.h"
 #include "ui/controls_ui.h"
+#include "ui/perf_overlay.h"
 #include "patches/extras.h"
 #include "patches/memory_patcher.h"
 #include "main/host.h"
@@ -958,7 +959,7 @@ u32 main_labels_at{}, main_clips_at{}, main_initial_target{}, options_label_at{}
 bool continue_available{};
 UI::GameLanguage menu_language{};
 
-enum Option : u32 { Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, MemoryModeOpt,
+enum Option : u32 { Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, MemoryModeOpt, PerfOverlayOpt,
                     Msaa, Filtering, PostEffects, Scaler, UpscaleQualityOpt, SharpnessOpt, FrameGenOpt, IntelXellOpt,
                     SkipIntro, SkipVideos, Cinematics4K, Mechanism, Recompilation, LazyAot, OptionCount, Empty = OptionCount };
 struct Setting {
@@ -969,7 +970,7 @@ struct Setting {
 };
 constexpr std::string_view resolutions[]{"480p", "720p", "1080p", "1440p", "1800p", "4K"}, frame_rates[]{"30 FPS", "40 FPS", "60 FPS", "120 FPS", "240 FPS", "480 FPS"},
     display_modes[]{"Windowed", "Borderless", "Exclusive"}, vsync_modes[]{"FIFO", "Mailbox", "Off"}, on_off[]{"Off", "On"},
-    memory_modes[]{"Auto", "8 GB Low RAM", "Standard"},
+    memory_modes[]{"Auto", "8 GB Low RAM", "Standard"}, overlay_modes[]{"Off", "Compact", "Detailed"},
     msaa[]{"Off", "2x", "4x"}, filtering[]{"Trilinear", "4x", "8x", "16x"}, anti_aliasing[]{"Off", "CMAA2"},
     scalers[]{"Bilinear / Bilinear", "FSR 1 / Lanczos 2", "TAA (Native)", "AMD FSR 3.1", "AMD FSR 4 (INT8)", "Intel XeSS-SR"},
     qualities[]{"Native AA", "Quality", "Balanced", "Performance"},
@@ -979,6 +980,7 @@ constexpr std::string_view resolutions[]{"480p", "720p", "1080p", "1440p", "1800
 Setting settings[OptionCount]{
     {"Resolution", resolutions, 2, 201}, {"Frame Rate", frame_rates, 2, 206}, {"Display Mode", display_modes, 1, 237},
     {"VRR", on_off, 0, 80}, {"VSync", vsync_modes, 0, 106}, {"NVIDIA Reflex", on_off, 0, 260}, {"Memory Mode", memory_modes, 0, 250},
+    {"Perf Overlay", overlay_modes, 0, 230},
     {"MSAA", msaa, 1, 106}, {"Texture Filtering", filtering, 0, 319}, {"Post Effects", anti_aliasing, 0, 235},
     {"Scaler", scalers, 0, 116}, {"Upscale Quality", qualities, 0, 285}, {"Sharpness", sharpness_levels, 3, 190},
     {"Frame Generation", frame_gens, 0, 320}, {"Intel XeLL", on_off, 1, 195},
@@ -986,7 +988,7 @@ Setting settings[OptionCount]{
     {"Shader Mechanism", mechanisms, 0, 338}, {"Shader Recompilation", compilation, 0, 400}, {"Lazy AOT", on_off, 0, 175}
 };
 constexpr Option pages[][kRows - 1]{
-    {Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, MemoryModeOpt, Empty, Empty},
+    {Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, MemoryModeOpt, PerfOverlayOpt, Empty},
     {Msaa, Filtering, PostEffects, Scaler, UpscaleQualityOpt, SharpnessOpt, FrameGenOpt, IntelXellOpt, Empty},
     {SkipIntro, SkipVideos, Mechanism, Recompilation, LazyAot, Empty, Empty, Empty, Empty}
 };
@@ -1017,7 +1019,7 @@ float ValueWidth(std::string_view value) {
         {"30 FPS", 120}, {"40 FPS", 121}, {"60 FPS", 120}, {"120 FPS", 133}, {"240 FPS", 141}, {"480 FPS", 142},  // digits + an estimated 77 for " FPS"
         {"Windowed", 196}, {"Borderless", 209}, {"Exclusive", 180}, {"FIFO", 84}, {"Mailbox", 153},
         {"Off", 67}, {"On", 57}, {"2x", 42}, {"4x", 43}, {"8x", 43}, {"16x", 57},
-        {"Auto", 92}, {"8 GB Low RAM", 250}, {"Standard", 170},
+        {"Auto", 92}, {"8 GB Low RAM", 250}, {"Standard", 170}, {"Compact", 170}, {"Detailed", 165},
         {"Trilinear", 178}, {"CMAA2", 129}, {"Bilinear / Bilinear", 344}, {"FSR 1 / Lanczos 2", 305},
         {"TAA (Native)", 230}, {"AMD FSR 3.1", 230}, {"AMD FSR 4 (INT8)", 295}, {"Intel XeSS-SR", 245},
         {"Native AA", 185}, {"Quality", 135}, {"Balanced", 170}, {"Performance", 235},
@@ -1089,6 +1091,7 @@ Config SelectedConfig() {
     config.vsync = VSync(settings[Vsync].index);
     config.nvidia_reflex = settings[Reflex].index;
     config.memory_mode = MemoryMode(settings[MemoryModeOpt].index);
+    config.perf_overlay = PerfOverlayMode(settings[PerfOverlayOpt].index);
     config.msaa = MsaaLevels[settings[Msaa].index];
     config.anisotropy = AnisotropyLevels[settings[Filtering].index];
     config.anti_aliasing = AntiAliasing(settings[PostEffects].index);
@@ -1115,6 +1118,7 @@ void Configure(const Config& config) {
     settings[Vsync].index = u32(config.vsync);
     settings[Reflex].index = config.nvidia_reflex;
     settings[MemoryModeOpt].index = u32(config.memory_mode);
+    settings[PerfOverlayOpt].index = u32(config.perf_overlay);
     settings[Msaa].index = u32(std::ranges::find(MsaaLevels, config.msaa) - MsaaLevels.begin());
     settings[Filtering].index = u32(std::ranges::find(AnisotropyLevels, config.anisotropy) - AnisotropyLevels.begin());
     settings[PostEffects].index = u32(config.anti_aliasing);
@@ -1550,6 +1554,7 @@ void PS4_SYSV_ABI Goto(u8* script, u32 state) {
             WriteRow(row);
             if (pages[page][row] == Mechanism) WriteRow(row + 2); // Lazy AOT, greyed out unless AOT
             if (pages[page][row] == DisplayModeOption) WriteRow(row + 1); // VRR, greyed out when windowed
+            if (pages[page][row] == PerfOverlayOpt) PerfOverlay::SetMode(PerfOverlayMode(setting.index));
             if (DebugEnabled()) Log(std::format("Title menu: {} = {}", setting.label, setting.values[setting.index]));
         }
         return;

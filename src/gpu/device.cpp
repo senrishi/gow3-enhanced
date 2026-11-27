@@ -242,6 +242,7 @@ void Initialize(SDL_Window* window, const Config& config) {
     vkGetPhysicalDeviceProperties2(context.physical, &properties);
     context.vendor_id = properties.properties.vendorID;
     context.device_id = properties.properties.deviceID;
+    context.gpu_name = properties.properties.deviceName;
     context.is_intel_arc = context.vendor_id == 0x8086 && properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
     context.luid_valid = id_props.deviceLUIDValid != VK_FALSE;
     if (context.luid_valid) std::memcpy(context.device_luid.data(), id_props.deviceLUID, sizeof(context.device_luid));
@@ -258,6 +259,7 @@ void Initialize(SDL_Window* window, const Config& config) {
         VkDeviceSize vram = 0;
         for (u32 i = 0; i < mp.memoryHeapCount; ++i)
             if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) vram = std::max(vram, mp.memoryHeaps[i].size);
+        context.vram_mb = u64(vram >> 20);
         for (u32 i = 0; i < mp.memoryTypeCount; ++i) {
             const auto flags = mp.memoryTypes[i].propertyFlags;
             if ((flags & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) ==

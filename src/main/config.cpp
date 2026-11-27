@@ -56,6 +56,7 @@ constexpr std::array<std::string_view, 6> ScalingFilters{"bilinear", "fsr1", "ta
 constexpr std::array<std::string_view, 4> UpscaleQualities{"native", "quality", "balanced", "performance"};
 constexpr std::array<std::string_view, 5> FrameGenerations{"off", "fsr3", "xess_mfg_2x", "xess_mfg_3x", "xess_mfg_4x"};
 constexpr std::array<std::string_view, 3> MemoryModes{"auto", "low_ram", "standard"};
+constexpr std::array<std::string_view, 3> PerfOverlayModes{"off", "compact", "detailed"};
 constexpr std::array<std::string_view, 2> ShaderModes{"sync", "async"};
 constexpr std::array<std::string_view, 2> ShaderMechanisms{"jit", "aot"};
 
@@ -139,6 +140,8 @@ Config LoadConfig(const std::filesystem::path& path) {
             valid = Boolean(value, config.intel_xell);
         } else if (key == "memory_mode") {
             valid = Choice(value, config.memory_mode, MemoryModes);
+        } else if (key == "perf_overlay") {
+            valid = Choice(value, config.perf_overlay, PerfOverlayModes);
         } else if (key == "sharpening" || key == "rcas_attenuation" || key == "language") {
             valid = true; // options of the removed launcher, still present in older config files
         } else if (key == "shader_recompilation") {
@@ -253,6 +256,7 @@ void SaveMenuConfig(const std::filesystem::path& path, const Config& config) {
         unsigned(config.display_mode) >= DisplayModes.size() || unsigned(config.vsync) >= VSyncModes.size() ||
         unsigned(config.scaling_filter) >= ScalingFilters.size() || unsigned(config.upscale_quality) >= UpscaleQualities.size() ||
         unsigned(config.frame_generation) >= FrameGenerations.size() || unsigned(config.memory_mode) >= MemoryModes.size() ||
+        unsigned(config.perf_overlay) >= PerfOverlayModes.size() ||
         unsigned(config.anti_aliasing) >= AntiAliasingModes.size() ||
         unsigned(config.shader_recompilation) >= ShaderModes.size() ||
         unsigned(config.shader_mechanism) >= ShaderMechanisms.size() ||
@@ -268,6 +272,7 @@ void SaveMenuConfig(const std::filesystem::path& path, const Config& config) {
         {"upscale_quality", std::string(UpscaleQualities[size_t(config.upscale_quality)])}, {"sharpness", std::to_string(config.sharpness)},
         {"frame_generation", std::string(FrameGenerations[size_t(config.frame_generation)])}, {"intel_xell", flag(config.intel_xell)},
         {"memory_mode", std::string(MemoryModes[size_t(config.memory_mode)])},
+        {"perf_overlay", std::string(PerfOverlayModes[size_t(config.perf_overlay)])},
         {"skip_intro", flag(config.skip_intro)},
         {"skip_videos", flag(config.skip_videos)}, {"cinematics_4k", flag(config.cinematics_4k)},
         {"shader_recompilation", std::string(ShaderModes[size_t(config.shader_recompilation)])},

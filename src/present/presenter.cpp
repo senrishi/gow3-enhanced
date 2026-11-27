@@ -8,6 +8,7 @@
 #include <backends/imgui_impl_vulkan.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <span>
@@ -16,6 +17,7 @@
 #include <vector>
 #include "orbis/common/thread.h"
 #include "ui/imgui_core.h"
+#include "ui/perf_overlay.h"
 #include "gpu/gpu_thread.h"
 #include "gpu/vk_gpu.h"
 #include "main/host.h"
@@ -89,6 +91,8 @@ std::array<VkPipeline, 4> cmaa_pipelines;
 ScalingFilter scaling;
 UpscaleQuality upscale_quality;
 float sharpness = 0.75f;
+u32 configured_sharpness = 75;
+u32 configured_eff_msaa = 1;
 FrameGeneration frame_generation;
 bool intel_xell = true;
 s64 configured_period_ns{};
@@ -101,6 +105,19 @@ std::array<u64, 2> slot_frame_ids{};
 u64 next_upscaler_frame_id = 1;
 AntiAliasing anti_aliasing;
 PFN_vkCmdPushDescriptorSetKHR push_descriptor;
+
+std::chrono::steady_clock::time_point perf_last_draw{};
+std::chrono::steady_clock::time_point perf_win_start{};
+u32 perf_base_frames = 0;
+u32 perf_out_frames = 0;
+float perf_base_fps = 0.0f;
+float perf_out_fps = 0.0f;
+u64 perf_last_guest_frame = 0;
+s64 perf_sim_start_ns = 0;
+s64 perf_render_start_ns = 0;
+std::atomic<float> perf_sim_ms{0.0f};
+std::atomic<float> perf_render_ms{0.0f};
+std::atomic<s64> perf_last_sim_start_ns{0};
 constexpr u32 easu_spv[]{
 #include "easu_spv.inc"
 };
@@ -425,6 +442,94 @@ bool Show(Frame& frame, VkRect2D& area, VkExtent2D& input, VkExtent2D target_ext
     return true;
 }
 
+void PublishPerfMetrics(bool new_frame, bool shown, bool has_scene, const Gpu::SceneBundle& scene,
+                        const TemporalUpscaler::Result& up_res, VkExtent2D input, VkRect2D area, VkExtent2D target_extent,
+                        s64 latch, std::chrono::steady_clock::time_point t_start,
+                        std::chrono::steady_clock::time_point t_end, bool use_dx12, bool reflex_active) {
+    const auto dx_tel = use_dx12 ? dx12_bridge.LastTelemetry() : Dx12MfgBridge::Telemetry{};
+    const u32 presented_count = use_dx12 ? std::max(1u, dx_tel.frames_presented) : (up_res.has_fg_interp ? 2u : 1u);
+
+    if (perf_win_start == std::chrono::steady_clock::time_point{}) perf_win_start = t_end;
+    if (new_frame) {
+        ++perf_base_frames;
+        perf_out_frames += presented_count;
+    }
+    const float win_s = std::chrono::duration<float>(t_end - perf_win_start).count();
+    if (win_s >= 0.5f) {
+        const float raw_base = float(perf_base_frames) / win_s;
+        const float raw_out = float(perf_out_frames) / win_s;
+        perf_base_fps = perf_base_fps > 0.1f ? (perf_base_fps * 0.45f + raw_base * 0.55f) : raw_base;
+        perf_out_fps = perf_out_fps > 0.1f ? (perf_out_fps * 0.45f + raw_out * 0.55f) : raw_out;
+        perf_base_frames = 0;
+        perf_out_frames = 0;
+        perf_win_start = t_end;
+    }
+
+    if (PerfOverlay::Mode() == PerfOverlayMode::Off) return;
+
+    const float present_ms = std::clamp(std::chrono::duration<float, std::milli>(t_end - t_start).count(), 0.0f, 500.0f);
+    const s64 now_ns = PresentationTiming::Now();
+    const s64 sim_ns = perf_last_sim_start_ns.load(std::memory_order_relaxed);
+    float host_resp_ms = 0.0f;
+    if (sim_ns > 0 && now_ns > sim_ns) host_resp_ms = float(double(now_ns - sim_ns) * 1e-6);
+    else if (latch > 0 && now_ns > latch) host_resp_ms = float(double(now_ns - latch) * 1e-6);
+    host_resp_ms = std::clamp(host_resp_ms, present_ms, 500.0f);
+
+    PerfOverlay::Snapshot snap{};
+    snap.base_fps = perf_base_fps;
+    snap.base_frame_ms = perf_base_fps > 0.1f ? (1000.0f / perf_base_fps) : 0.0f;
+    snap.output_fps = perf_out_fps;
+    snap.output_frame_ms = perf_out_fps > 0.1f ? (1000.0f / perf_out_fps) : 0.0f;
+    snap.actual_multiplier = (perf_base_fps > 0.1f && perf_out_fps > 0.1f) ? (perf_out_fps / perf_base_fps) : float(presented_count);
+
+    snap.has_xell_report = use_dx12 && dx_tel.xell_active && dx_tel.xell_total_ms > 0.01f;
+    snap.host_response_ms = host_resp_ms;
+    if (snap.has_xell_report) {
+        snap.response_ms = dx_tel.xell_total_ms;
+        snap.sim_ms = dx_tel.xell_sim_ms;
+        snap.render_ms = dx_tel.xell_render_ms;
+        snap.present_ms = dx_tel.xell_present_ms;
+    } else {
+        snap.response_ms = host_resp_ms;
+        snap.sim_ms = perf_sim_ms.load(std::memory_order_relaxed);
+        snap.render_ms = perf_render_ms.load(std::memory_order_relaxed);
+        snap.present_ms = present_ms;
+    }
+
+    snap.requested_scaler = scaling;
+    snap.active_scaler = has_scene ? up_res.actual_filter : scaling;
+    snap.upscale_quality = upscale_quality;
+    snap.sharpness = configured_sharpness;
+    snap.render_w = (has_scene && up_res.render_w) ? up_res.render_w : (shown ? input.width : target_extent.width);
+    snap.render_h = (has_scene && up_res.render_h) ? up_res.render_h : (shown ? input.height : target_extent.height);
+    snap.output_w = (has_scene && up_res.output_extent.width) ? up_res.output_extent.width
+                  : (shown && area.extent.width ? area.extent.width : target_extent.width);
+    snap.output_h = (has_scene && up_res.output_extent.height) ? up_res.output_extent.height
+                  : (shown && area.extent.height ? area.extent.height : target_extent.height);
+    snap.effective_msaa = configured_eff_msaa;
+    snap.upscaled = has_scene && up_res.upscaled;
+    snap.scene_active = has_scene;
+    snap.camera_valid = has_scene && scene.valid;
+    if (up_res.fallback_note) snap.fallback_note = up_res.fallback_note;
+
+    snap.requested_fg = frame_generation;
+    snap.fg_active = use_dx12 ? dx_tel.fg_enabled : up_res.has_fg_interp;
+    snap.fg_frames_presented = presented_count;
+    snap.fg_result = use_dx12 ? dx_tel.fg_result : 0;
+    snap.dx12_interop = use_dx12;
+    snap.xell_active = use_dx12 && dx_tel.xell_active;
+    snap.reflex_active = reflex_active;
+
+    const auto& vk = Vulkan::Get();
+    snap.gpu_name = vk.gpu_name;
+    snap.vram_mb = vk.vram_mb;
+    snap.rebar_enabled = vk.rebar_enabled;
+    snap.low_sys_ram = vk.low_sys_ram;
+    snap.fsr4_int8_hw = vk.fsr4_int8_ready;
+    snap.xess_hw = vk.xess_sr_ready;
+    PerfOverlay::Publish(snap);
+}
+
 void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame) {
     const bool use_dx12 = dx12_bridge.Active();
     if (!use_dx12 && !swapchain && !CreateSwapchain()) return;
@@ -524,13 +629,22 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame) {
     const bool want_scene_pipeline = shown && (IsTemporalScaler(scaling) || frame_generation != FrameGeneration::Off);
     const bool has_scene = want_scene_pipeline && GpuThread::CaptureScene(address, scene);
     const float frame_time_ms = float(configured_period_ns) / 1'000'000.0f;
+    const bool new_frame = shown && (latch != 0 || (guest_frame && guest_frame != perf_last_guest_frame));
+    if (guest_frame) perf_last_guest_frame = guest_frame;
+    float dt_ms = frame_time_ms;
+    if (new_frame) {
+        if (perf_last_draw != std::chrono::steady_clock::time_point{}) {
+            dt_ms = std::clamp(std::chrono::duration<float, std::milli>(t_start - perf_last_draw).count(), 1.0f, 100.0f);
+        }
+        perf_last_draw = t_start;
+    }
 
     TemporalUpscaler::Result up_res{};
     if (has_scene) {
         const u64 fid = next_upscaler_frame_id++;
         slot_frame_ids[slot] = fid;
         const bool run_fsr_fg = !use_dx12 && frame_generation == FrameGeneration::Fsr3;
-        up_res = temporal_upscaler.Process(frame.cmd, fid, scaling, upscale_quality, sharpness, frame_time_ms,
+        up_res = temporal_upscaler.Process(frame.cmd, fid, scaling, upscale_quality, sharpness, dt_ms,
                                            run_fsr_fg, area.extent, frame.game, input, scene);
     }
 
@@ -598,7 +712,9 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame) {
 
     if (use_dx12) {
         record_present_pass(frame.cmd, target_view, target_image, source, false, false);
-        dx12_bridge.EndFrameAndPresent(frame.cmd, queue, frame.fence, scene, frame_time_ms, ++present_id);
+        dx12_bridge.EndFrameAndPresent(frame.cmd, queue, frame.fence, scene, dt_ms, ++present_id);
+        const auto t_end = std::chrono::steady_clock::now();
+        PublishPerfMetrics(new_frame, shown, has_scene, scene, up_res, input, area, target_extent, latch, t_start, t_end, true, false);
         GpuThread::RecordPresent(t_start, t_acquired);
         return;
     }
@@ -648,6 +764,8 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame) {
             .pNext = (Vulkan::Get().present_wait && id2) ? &identity2 : nullptr, .waitSemaphoreCount = 1,
             .pWaitSemaphores = &rendered[index2], .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &index2};
         const VkResult pres_r = t->SubmitAndPresent(queue, submit_real, fg_fence, present2, id2, latch, Vulkan::QueueMutex());
+        PublishPerfMetrics(new_frame, shown, has_scene, scene, up_res, input, area, target_extent, latch,
+                           t_start, std::chrono::steady_clock::now(), false, t->ReflexActive());
         GpuThread::RecordPresent(t_start, t_acquired);
         if (pres_r == VK_SUBOPTIMAL_KHR || Remake(pres_r)) CreateSwapchain();
         else Check(pres_r, "Present (FG real)");
@@ -666,6 +784,8 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame) {
     const VkPresentInfoKHR present{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .pNext = Vulkan::Get().present_wait ? &identity : nullptr, .waitSemaphoreCount = 1,
         .pWaitSemaphores = &rendered[index], .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &index};
     const VkResult presented = t->SubmitAndPresent(queue, submit, frame.fence, present, id, latch, Vulkan::QueueMutex());
+    PublishPerfMetrics(new_frame, shown, has_scene, scene, up_res, input, area, target_extent, latch,
+                       t_start, std::chrono::steady_clock::now(), false, t->ReflexActive());
     GpuThread::RecordPresent(t_start, t_acquired);
     if (presented == VK_SUBOPTIMAL_KHR || Remake(presented)) CreateSwapchain();
     else Check(presented, "Present");
@@ -884,6 +1004,8 @@ void Flipped(u64 address, bool bgra, u64 frame_id) {
 void SetGamma(float value) { output_gamma.store(value, std::memory_order_relaxed); }
 
 void BeforeInput() {
+    perf_sim_start_ns = PresentationTiming::Now();
+    perf_last_sim_start_ns.store(perf_sim_start_ns, std::memory_order_relaxed);
     if (auto* t = timing.load(std::memory_order_acquire)) t->BeginInput();
     if (intel_xell && dx12_bridge.Active()) {
         const u32 fid = u32(present_id + 1u);
@@ -893,17 +1015,26 @@ void BeforeInput() {
     }
 }
 u64 EndSimulation() {
+    if (perf_sim_start_ns > 0) {
+        const s64 dt = PresentationTiming::Now() - perf_sim_start_ns;
+        if (dt > 0) perf_sim_ms.store(float(double(dt) * 1e-6), std::memory_order_relaxed);
+    }
     if (intel_xell && dx12_bridge.Active()) dx12_bridge.Marker(u32(present_id + 1u), 1 /* XELL_SIMULATION_END */);
     if (auto* t = timing.load(std::memory_order_acquire)) return t->EndSimulation();
     return 0;
 }
 void BeginRender(u64 id) {
     render_frame = id;
+    perf_render_start_ns = PresentationTiming::Now();
     if (intel_xell && dx12_bridge.Active()) dx12_bridge.Marker(u32(present_id + 1u), 2 /* XELL_RENDERSUBMIT_START */);
     if (auto* t = timing.load(std::memory_order_acquire)) t->Marker(id, VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
 }
 void EndRender(u64 id) {
     rendered_frame.store(id, std::memory_order_release);
+    if (perf_render_start_ns > 0) {
+        const s64 dt = PresentationTiming::Now() - perf_render_start_ns;
+        if (dt > 0) perf_render_ms.store(float(double(dt) * 1e-6), std::memory_order_relaxed);
+    }
     if (intel_xell && dx12_bridge.Active()) dx12_bridge.Marker(u32(present_id + 1u), 3 /* XELL_RENDERSUBMIT_END */);
     if (auto* t = timing.load(std::memory_order_acquire)) t->Marker(id, VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
 }
@@ -913,10 +1044,13 @@ void Initialize(SDL_Window* sdl_window, const Config& config) {
     window = sdl_window;
     scaling = config.scaling_filter;
     upscale_quality = config.upscale_quality;
+    configured_sharpness = config.sharpness;
     sharpness = std::clamp(float(config.sharpness) / 100.0f, 0.0f, 1.0f);
+    configured_eff_msaa = EffectiveMsaa(config);
     frame_generation = config.frame_generation;
     intel_xell = config.intel_xell;
     configured_period_ns = FramePeriodNs(config.fps);
+    PerfOverlay::Initialize(config.perf_overlay);
     GpuThread::ConfigureTemporal(IsTemporalScaler(scaling), NeedsSceneCapture(config));
     const auto& vk = Vulkan::Get();
     device = vk.device;

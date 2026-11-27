@@ -185,6 +185,7 @@ struct TemporalUpscaler::Impl {
     // AMD FSR 4 INT8
     bool fsr4_disabled = false;
     bool fsr4_logged_missing = false;
+    const char* fsr4_fail_reason = nullptr;
     FfxInterface fsr4_iface{};
     std::vector<uint8_t> fsr4_scratch;
     ffxContext fsr4_ctx = nullptr;
@@ -194,6 +195,7 @@ struct TemporalUpscaler::Impl {
     // Intel XeSS-SR
     XessUpscaler xess;
     bool xess_disabled = false;
+    const char* xess_fail_reason = nullptr;
 
     // AMD FSR 3.1.6 Frame Generation
     FfxVkFsr3_3_1_6FrameGenerationContext* fsr_fg_ctx = nullptr;
@@ -443,6 +445,7 @@ struct TemporalUpscaler::Impl {
 
         if (!loaded) {
             fsr4_disabled = true;
+            fsr4_fail_reason = "No fsr4_shaders -> FSR 3.1";
             if (!fsr4_logged_missing) {
                 fsr4_logged_missing = true;
                 Log("FSR 4 INT8 shader bundle not found in fsr4_shaders/; falling back to FSR 3.1");
@@ -625,8 +628,16 @@ TemporalUpscaler::Result TemporalUpscaler::Process(
     const float jy = -scene.jitter[1];
 
     ScalingFilter active_filter = filter;
-    if (active_filter == ScalingFilter::Xess && impl_->xess_disabled) active_filter = ScalingFilter::Fsr3;
-    if (active_filter == ScalingFilter::Fsr4 && impl_->fsr4_disabled) active_filter = ScalingFilter::Fsr3;
+    const char* fallback_note = nullptr;
+    if (active_filter == ScalingFilter::Xess && impl_->xess_disabled) {
+        active_filter = ScalingFilter::Fsr3;
+        fallback_note = impl_->xess_fail_reason ? impl_->xess_fail_reason : "XeSS unavailable -> FSR 3.1";
+    }
+    if (active_filter == ScalingFilter::Fsr4 && impl_->fsr4_disabled) {
+        active_filter = ScalingFilter::Fsr3;
+        fallback_note = impl_->fsr4_fail_reason ? impl_->fsr4_fail_reason : "FSR 4 unavailable -> FSR 3.1";
+    }
+    ScalingFilter executed_filter = active_filter;
 
     // 1. Intel XeSS-SR
     if (active_filter == ScalingFilter::Xess) {
@@ -666,10 +677,14 @@ TemporalUpscaler::Result TemporalUpscaler::Process(
                 }
             } else {
                 impl_->xess_disabled = true;
+                impl_->xess_fail_reason = "XeSS execute failed -> FSR 3.1";
+                fallback_note = impl_->xess_fail_reason;
                 active_filter = ScalingFilter::Fsr3;
             }
         } else {
             impl_->xess_disabled = true;
+            impl_->xess_fail_reason = "XeSS init failed -> FSR 3.1";
+            fallback_note = impl_->xess_fail_reason;
             active_filter = ScalingFilter::Fsr3;
         }
     }
@@ -738,11 +753,15 @@ TemporalUpscaler::Result TemporalUpscaler::Process(
             if (ffxFsr4V07Dispatch(&impl_->fsr4_ctx, &dd.header) == FFX_API_RETURN_OK) {
                 MemoryComputeBarrier(cmd);
                 upscaled_view = impl_->upscale_out.view;
+                executed_filter = ScalingFilter::Fsr4;
             } else {
                 impl_->fsr4_disabled = true;
+                impl_->fsr4_fail_reason = "FSR4 dispatch failed -> FSR 3.1";
+                fallback_note = impl_->fsr4_fail_reason;
                 active_filter = ScalingFilter::Fsr3;
             }
         } else {
+            fallback_note = impl_->fsr4_fail_reason ? impl_->fsr4_fail_reason : "FSR4 init failed -> FSR 3.1";
             active_filter = ScalingFilter::Fsr3;
         }
     }
@@ -793,6 +812,7 @@ TemporalUpscaler::Result TemporalUpscaler::Process(
             if (ffxVkPortableUpscaleContextRecordDispatch(impl_->fsr3_ctx, &di) == FFX_VK_PORTABLE_OK) {
                 MemoryComputeBarrier(cmd);
                 upscaled_view = impl_->upscale_out.view;
+                executed_filter = ScalingFilter::Fsr3;
             }
         }
     }
@@ -839,6 +859,7 @@ TemporalUpscaler::Result TemporalUpscaler::Process(
             MemoryComputeBarrier(cmd);
             impl_->taa_hist_idx ^= 1u;
             upscaled_view = impl_->taa_resolved.view;
+            executed_filter = ScalingFilter::Taa;
 
             if (sharpness > 0.001f && impl_->sharpen_pl &&
                 impl_->EnsureTex(cmd, impl_->upscale_out, ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT, rw_usage)) {
@@ -894,6 +915,10 @@ TemporalUpscaler::Result TemporalUpscaler::Process(
     out.hudless_image = impl_->hudless_out.image;
     out.hudless_view = impl_->hudless_out.view;
     out.output_extent = {ow, oh};
+    out.render_w = rw;
+    out.render_h = rh;
+    out.actual_filter = upscaled_view ? executed_filter : filter;
+    out.fallback_note = fallback_note;
     out.upscaled = upscaled_view != VK_NULL_HANDLE;
     out.has_hudless = true;
 

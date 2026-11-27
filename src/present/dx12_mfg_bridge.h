@@ -21,7 +21,19 @@ public:
                     VkDevice vk_device, VkQueue vk_queue, uint32_t vk_family, const Config& config);
     void Shutdown();
 
+    struct Telemetry {
+        bool fg_enabled = false;
+        uint32_t frames_presented = 1;
+        int fg_result = 0;
+        bool xell_active = false;
+        float xell_total_ms = 0.0f;
+        float xell_sim_ms = 0.0f;
+        float xell_render_ms = 0.0f;
+        float xell_present_ms = 0.0f;
+    };
+
     bool Active() const { return active_; }
+    Telemetry LastTelemetry() const;
     VkFormat BackbufferFormat() const { return VK_FORMAT_B8G8R8A8_UNORM; }
     VkExtent2D Extent() const { return extent_; }
 

@@ -14,6 +14,7 @@ enum class ScalingFilter { Bilinear, Fsr1, Taa, Fsr3, Fsr4, Xess };
 enum class UpscaleQuality { Native, Quality, Balanced, Performance };
 enum class FrameGeneration { Off, Fsr3, XessMfg2x, XessMfg3x, XessMfg4x };
 enum class MemoryMode { Auto, LowRam, Standard };
+enum class PerfOverlayMode { Off, Compact, Detailed };
 enum class ShaderRecompilation { Sync, Async };
 enum class ShaderMechanism { Jit, Aot };
 // Output resolutions of the resolution patches (God_of_War_III_Remastered.xml, kvicken + cuesta4).
@@ -81,6 +82,7 @@ struct Config {
     FrameGeneration frame_generation = FrameGeneration::Off;
     bool intel_xell = true;                 // Intel Low Latency (pairs with XeSS-FG or Intel GPUs)
     MemoryMode memory_mode = MemoryMode::Auto;
+    PerfOverlayMode perf_overlay = PerfOverlayMode::Off;
     ShaderRecompilation shader_recompilation = ShaderRecompilation::Async;
     ShaderMechanism shader_mechanism = ShaderMechanism::Aot;
     bool lazy_aot = true;                   // AOT builds a fixed quarter of all WAD variants per eligible launch

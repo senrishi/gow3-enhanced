@@ -92,6 +92,8 @@ struct Device {
     bool xess_sr_ready;
     bool win32_interop_ready;
     bool low_sys_ram;
+    std::string gpu_name;
+    u64 vram_mb = 0;
     std::array<u8, 8> device_luid{};
     bool luid_valid;
 };

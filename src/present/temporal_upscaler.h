@@ -17,6 +17,10 @@ public:
         VkImage fg_interp_image = VK_NULL_HANDLE;
         VkImageView fg_interp_view = VK_NULL_HANDLE;   // RGBA16F interpolated frame (when FSR 3.1 FG ran)
         VkExtent2D output_extent{};
+        uint32_t render_w = 0;
+        uint32_t render_h = 0;
+        ScalingFilter actual_filter = ScalingFilter::Bilinear;
+        const char* fallback_note = nullptr;
         bool upscaled = false;
         bool has_hudless = false;
         bool has_fg_interp = false;

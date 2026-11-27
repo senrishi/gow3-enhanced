@@ -128,6 +128,7 @@ constexpr Help help[]{
     {"Display", "VSync", "FIFO: no tearing, more input lag. Mailbox: no tearing, less lag, more GPU work. Off: least lag, may tear."},
     {"Display", "NVIDIA Reflex", "Lowers input lag when the GPU is the limit, at a small cost in FPS and frame pacing. Requires a compatible NVIDIA GPU and driver."},
     {"Display", "Memory Mode", "Auto enables compact VRAM and host-RAM budgets on systems with 8 GB RAM or 4 GB VRAM. 8 GB Low RAM forces aggressive texture eviction and smaller caches."},
+    {"Display", "Perf Overlay", "Shows a live performance overlay with Base FPS, Output FPS, Response Time, upscaler status, and Frame Generation health. Press F3 anytime to cycle Off, Compact, and Detailed."},
     {"Graphics", "MSAA", "Smooths jagged edges. 2x is the original. 4x is smoother and needs more GPU power and video memory. Disabled automatically when a temporal scaler is selected."},
     {"Graphics", "Texture Filtering", "Trilinear is the original. 4x to 16x anisotropic keeps textures sharp at steep angles, at a small GPU cost."},
     {"Graphics", "Post Effects", "CMAA2 smooths jagged edges after the image is drawn, at a small GPU cost."},

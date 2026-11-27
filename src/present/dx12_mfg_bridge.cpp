@@ -226,6 +226,7 @@ struct Dx12MfgBridge::Impl {
     decltype(&xefgSwapChainSetNumInterpolatedFrames) fn_fg_set_num_interp = nullptr;
     decltype(&xefgSwapChainSetUiCompositionState) fn_fg_set_ui_state = nullptr;
     decltype(&xefgSwapChainSetLatencyReduction) fn_fg_set_xell = nullptr;
+    decltype(&xefgSwapChainGetLastPresentStatus) fn_fg_last_status = nullptr;
     decltype(&xefgSwapChainDestroy) fn_fg_destroy = nullptr;
 
     decltype(&xellD3D12CreateContext) fn_xell_create = nullptr;
@@ -233,6 +234,10 @@ struct Dx12MfgBridge::Impl {
     decltype(&xellSetSleepMode) fn_xell_sleep_mode = nullptr;
     decltype(&xellSleep) fn_xell_sleep = nullptr;
     decltype(&xellAddMarkerData) fn_xell_marker = nullptr;
+    decltype(&xellGetFramesReports) fn_xell_reports = nullptr;
+
+    mutable std::mutex telemetry_mutex;
+    Dx12MfgBridge::Telemetry telemetry{};
 
     bool LoadApis(bool enable_xell) {
         xefg_dll = LoadLibraryExW(L"libxess_fg.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -253,6 +258,7 @@ struct Dx12MfgBridge::Impl {
         fn_fg_set_num_interp = reinterpret_cast<decltype(fn_fg_set_num_interp)>(GetProcAddress(xefg_dll, "xefgSwapChainSetNumInterpolatedFrames"));
         fn_fg_set_ui_state = reinterpret_cast<decltype(fn_fg_set_ui_state)>(GetProcAddress(xefg_dll, "xefgSwapChainSetUiCompositionState"));
         fn_fg_set_xell = reinterpret_cast<decltype(fn_fg_set_xell)>(GetProcAddress(xefg_dll, "xefgSwapChainSetLatencyReduction"));
+        fn_fg_last_status = reinterpret_cast<decltype(fn_fg_last_status)>(GetProcAddress(xefg_dll, "xefgSwapChainGetLastPresentStatus"));
         fn_fg_destroy = reinterpret_cast<decltype(fn_fg_destroy)>(GetProcAddress(xefg_dll, "xefgSwapChainDestroy"));
 
         if (!fn_fg_create || !fn_fg_init_desc || !fn_fg_get_sc || !fn_fg_tag_res ||
@@ -270,6 +276,7 @@ struct Dx12MfgBridge::Impl {
                 fn_xell_sleep_mode = reinterpret_cast<decltype(fn_xell_sleep_mode)>(GetProcAddress(xell_dll, "xellSetSleepMode"));
                 fn_xell_sleep = reinterpret_cast<decltype(fn_xell_sleep)>(GetProcAddress(xell_dll, "xellSleep"));
                 fn_xell_marker = reinterpret_cast<decltype(fn_xell_marker)>(GetProcAddress(xell_dll, "xellAddMarkerData"));
+                fn_xell_reports = reinterpret_cast<decltype(fn_xell_reports)>(GetProcAddress(xell_dll, "xellGetFramesReports"));
             }
         }
         return true;
@@ -803,10 +810,48 @@ bool Dx12MfgBridge::EndFrameAndPresent(VkCommandBuffer cmd, VkQueue vk_queue, Vk
         impl_->fn_fg_tag_const(impl_->xefg_ctx, pid, &fc);
     }
 
+    if (impl_->fn_fg_set_heap && impl_->xefg_heap) impl_->fn_fg_set_heap(impl_->xefg_ctx, impl_->xefg_heap, 0);
     impl_->fn_fg_set_pid(impl_->xefg_ctx, pid);
     const UINT sync = impl_->vsync_on ? 1u : 0u;
     const UINT flags = (!impl_->vsync_on && impl_->allow_tearing) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
     impl_->swapchain->Present(sync, flags);
+
+    Telemetry t{};
+    t.fg_enabled = enable_fg;
+    t.xell_active = impl_->xell_ctx != nullptr;
+    if (impl_->fn_fg_last_status) {
+        xefg_swapchain_present_status_t st{};
+        if (impl_->fn_fg_last_status(impl_->xefg_ctx, &st) == XEFG_SWAPCHAIN_RESULT_SUCCESS) {
+            t.fg_enabled = st.isFrameGenEnabled != 0;
+            t.frames_presented = (t.fg_enabled && st.framesPresented > 0u) ? st.framesPresented : 1u;
+            t.fg_result = int(st.frameGenResult);
+        }
+    }
+    if (impl_->xell_ctx && impl_->fn_xell_reports) {
+        xell_frame_report_t reports[64]{};
+        if (impl_->fn_xell_reports(impl_->xell_ctx, reports) == XELL_RESULT_SUCCESS) {
+            const xell_frame_report_t* latest = nullptr;
+            for (const auto& r : reports) {
+                if (r.m_sim_start_ts != 0 && r.m_present_end_ts > r.m_sim_start_ts &&
+                    (!latest || r.m_frame_id >= latest->m_frame_id)) {
+                    latest = &r;
+                }
+            }
+            if (latest) {
+                t.xell_total_ms = float(double(latest->m_present_end_ts - latest->m_sim_start_ts) * 1e-6);
+                if (latest->m_sim_end_ts > latest->m_sim_start_ts)
+                    t.xell_sim_ms = float(double(latest->m_sim_end_ts - latest->m_sim_start_ts) * 1e-6);
+                if (latest->m_render_submit_end_ts > latest->m_render_submit_start_ts)
+                    t.xell_render_ms = float(double(latest->m_render_submit_end_ts - latest->m_render_submit_start_ts) * 1e-6);
+                if (latest->m_present_end_ts > latest->m_present_start_ts)
+                    t.xell_present_ms = float(double(latest->m_present_end_ts - latest->m_present_start_ts) * 1e-6);
+            }
+        }
+    }
+    {
+        std::scoped_lock lock(impl_->telemetry_mutex);
+        impl_->telemetry = t;
+    }
 
     const uint64_t d3d_sig = ++impl_->fence_val;
     impl_->d3d_queue->Signal(impl_->shared_fence, d3d_sig);
@@ -838,6 +883,16 @@ void Dx12MfgBridge::Marker(uint32_t frame_id, int marker_type) {
 #else
     (void)frame_id;
     (void)marker_type;
+#endif
+}
+
+Dx12MfgBridge::Telemetry Dx12MfgBridge::LastTelemetry() const {
+#ifdef _WIN32
+    if (!impl_) return {};
+    std::scoped_lock lock(impl_->telemetry_mutex);
+    return impl_->telemetry;
+#else
+    return {};
 #endif
 }
 

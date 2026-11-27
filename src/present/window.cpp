@@ -39,6 +39,7 @@
 #include "gpu/shaders/shader_cache.h"
 #include "gpu/shaders/shader_recipes.h"
 #include "present/sdl_window.h"
+#include "ui/perf_overlay.h"
 
 Frontend::WindowSDL* g_window; // read by input/input_mouse.cpp
 
@@ -508,6 +509,16 @@ void RunEventLoop(const std::filesystem::path& log_path, const std::filesystem::
                 SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, Tr("Could not restart the game"), error.what(), window);
                 continue;
             }
+        }
+        if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_F3 && !event.key.repeat) {
+            const auto mode = PerfOverlay::CycleMode();
+            const auto cfg_path = game_directory / PortDir::Root / PortDir::Settings / "config.cfg";
+            try {
+                Config cfg = LoadConfig(cfg_path);
+                cfg.perf_overlay = mode;
+                SaveMenuConfig(cfg_path, cfg);
+            } catch (...) {}
+            continue;
         }
         const bool captured = ImGui::Core::ProcessEvent(event);
         if (ImGui::Core::MustKeepDrawing()) ImGui::Core::NewFrame();

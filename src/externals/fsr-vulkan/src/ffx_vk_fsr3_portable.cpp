@@ -70,7 +70,7 @@ static FfxErrorCode trackedCreateBackendContext(
 
 static FfxVkPortableResult fromFfxResult(FfxErrorCode result)
 {
-    switch (static_cast<uint32_t>(result)) {
+    switch (static_cast<int32_t>(result)) {
     case FFX_OK:
         return FFX_VK_PORTABLE_OK;
     case FFX_ERROR_INVALID_POINTER:

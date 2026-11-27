@@ -85,7 +85,7 @@ std::vector<uint8_t> ReadFileBytes(const std::filesystem::path& path) {
     if (!in) return {};
     const auto sz = in.tellg();
     if (sz <= 0) return {};
-    std::vector<uint8_t> data(size_t(sz));
+    std::vector<uint8_t> data(static_cast<size_t>(sz));
     in.seekg(0);
     if (!in.read(reinterpret_cast<char*>(data.data()), sz)) return {};
     return data;
@@ -111,8 +111,9 @@ FfxSurfaceFormat ToFfxSurfaceFormat(VkFormat fmt) {
     case VK_FORMAT_R8G8B8A8_SRGB: return FFX_SURFACE_FORMAT_R8G8B8A8_SRGB;
     case VK_FORMAT_B8G8R8A8_UNORM: return FFX_SURFACE_FORMAT_B8G8R8A8_UNORM;
     case VK_FORMAT_B8G8R8A8_SRGB: return FFX_SURFACE_FORMAT_B8G8R8A8_SRGB;
-    case VK_FORMAT_R11G11B10_UFLOAT_PACK32: return FFX_SURFACE_FORMAT_R11G11B10_FLOAT;
-    case VK_FORMAT_R10G10B10A2_UNORM: return FFX_SURFACE_FORMAT_R10G10B10A2_UNORM;
+    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return FFX_SURFACE_FORMAT_R11G11B10_FLOAT;
+    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
+    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return FFX_SURFACE_FORMAT_R10G10B10A2_UNORM;
     default: return FFX_SURFACE_FORMAT_R8G8B8A8_UNORM;
     }
 }
@@ -688,7 +689,7 @@ TemporalUpscaler::Result TemporalUpscaler::Process(
                     .accessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
                     .restoreLayout = VK_IMAGE_LAYOUT_GENERAL,
                     .restoreStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    .restoreAccessMask = is_out ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT : VK_ACCESS_SHADER_READ_BIT,
+                    .restoreAccessMask = VkAccessFlags(is_out ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT) : VK_ACCESS_SHADER_READ_BIT),
                 };
                 ffxFsr4VkSetExternalImageState(&impl_->fsr4_iface, &st);
             };
@@ -759,8 +760,8 @@ TemporalUpscaler::Result TemporalUpscaler::Process(
                     .extent = {w, h},
                     .mipCount = 1,
                     .arrayLayers = 1,
-                    .usage = is_out ? (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
-                                    : (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT),
+                    .usage = VkImageUsageFlags(is_out ? (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)
+                                                      : (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)),
                     .aspect = VK_IMAGE_ASPECT_COLOR_BIT,
                     .state = is_out ? FFX_VK_PORTABLE_RESOURCE_STATE_UNORDERED_ACCESS : FFX_VK_PORTABLE_RESOURCE_STATE_COMPUTE_READ,
                     .view = view,

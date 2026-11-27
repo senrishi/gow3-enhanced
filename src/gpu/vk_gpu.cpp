@@ -2289,28 +2289,49 @@ void Renderer::Impl::CaptureCameraFromWalk(const CpuRead& cpu, u32 vert_count) {
     const u64 vs_addr = (u64)(sh[0x48] | (u64)sh[0x49] << 32) << 8;
     if (!vs_addr) return;
     static thread_local Prepared cam_prep{};
-    if (!Identify(Gcn::Stage::Vertex, vs_addr, &sh[0x4C], cpu, sh[0x4A], sh[0x4B], false, cam_prep) || !cam_prep.slots)
+    if (!Identify(Gcn::Stage::Vertex, vs_addr, &sh[0x4C], cpu, sh[0x4A], sh[0x4B], false, cam_prep) ||
+        (!cam_prep.consts && !cam_prep.paths))
         return;
 
     std::array<float, 16> vp_mat{};
     float m11 = 0.0f;
     bool found = false;
-    for (size_t k = 0; k < cam_prep.slots->size() && !found; ++k) {
-        if ((*cam_prep.slots)[k].kind != Gcn::SlotKind::Buffer) continue;
-        const u32* w_desc = cam_prep.desc[k];
-        if (!w_desc) continue;
-        const u64 base = (u64)(w_desc[1] & 0xFFFF) << 32 | w_desc[0];
-        const u32 stride = (w_desc[1] >> 16) & 0x3FFF;
-        const u64 bytes = std::min<u64>(4096, stride ? u64(stride) * w_desc[2] : u64(w_desc[2]));
-        if (bytes < 64) continue;
+    auto scan_buf = [&](u64 base, u64 bytes) {
+        if (found || bytes < 64) return;
+        bytes = std::min<u64>(4096, bytes);
         const auto* f = reinterpret_cast<const float*>(cpu(base, bytes));
-        if (!f) continue;
+        if (!f) return;
         const size_t floats = bytes / 4;
         for (size_t off = 0; off + 16 <= floats; off += 4) {
             if (CameraVp::LooksLikeViewProjection(f + off, vp_mat, m11)) {
                 found = true;
                 break;
             }
+        }
+    };
+    if (cam_prep.consts) {
+        for (const Gcn::Const& c : *cam_prep.consts) {
+            if (found) break;
+            const u32* w_desc = Locate(c.path, c.buffer ? 4 : 2, &sh[0x4C], cpu);
+            if (!w_desc) continue;
+            const u64 base = (u64)(w_desc[1] & 0xFFFF) << 32 | w_desc[0];
+            u64 bytes = std::max<u64>(c.hi, 256);
+            if (c.buffer) {
+                const u64 stride = (w_desc[1] >> 16) & 0x3FFF;
+                bytes = stride ? stride * w_desc[2] : w_desc[2];
+            }
+            scan_buf(base, bytes);
+        }
+    }
+    if (!found && cam_prep.paths) {
+        for (const Gcn::Path& bp : *cam_prep.paths) {
+            if (found) break;
+            const u32* w_desc = Locate(bp, 4, &sh[0x4C], cpu);
+            if (!w_desc) continue;
+            const u64 base = (u64)(w_desc[1] & 0xFFFF) << 32 | w_desc[0];
+            const u64 stride = (w_desc[1] >> 16) & 0x3FFF;
+            const u64 bytes = stride ? stride * w_desc[2] : w_desc[2];
+            scan_buf(base, bytes);
         }
     }
     if (!found) return;

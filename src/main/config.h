@@ -106,6 +106,10 @@ inline constexpr bool IsXessMfg(FrameGeneration fg) {
     return fg == FrameGeneration::XessMfg2x || fg == FrameGeneration::XessMfg3x || fg == FrameGeneration::XessMfg4x;
 }
 
+inline constexpr bool NeedsSceneCapture(const Config& config) {
+    return IsTemporalScaler(config.scaling_filter) || config.frame_generation != FrameGeneration::Off;
+}
+
 inline constexpr unsigned EffectiveMsaa(const Config& config) {
     return NeedsSceneCapture(config) ? 1u : config.msaa;
 }
@@ -118,10 +122,6 @@ inline constexpr unsigned FgMultiplier(FrameGeneration fg) {
     case FrameGeneration::XessMfg4x: return 4u;
     default: return 1u;
     }
-}
-
-inline constexpr bool NeedsSceneCapture(const Config& config) {
-    return IsTemporalScaler(config.scaling_filter) || config.frame_generation != FrameGeneration::Off;
 }
 
 struct RenderResolution {

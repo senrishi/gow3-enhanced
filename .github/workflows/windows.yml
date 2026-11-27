@@ -240,11 +240,13 @@ jobs:
           $suffix = if ($env:VARIANT -eq 'ivybridge') { '-AVX1' } else { '' }
           if ($env:PACKAGE_SUFFIX -eq '-NoUpdater') { $binaries += '/no-updater' }
           Copy-Item "$binaries/gow3.exe", src/main/gow3_debug.cmd $package -Force
-          $xessBase = 'https://github.com/intel/xess/raw/8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0/bin'
+          $xessBase = 'https://raw.githubusercontent.com/intel/xess/8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0/bin'
           foreach ($dll in 'libxess.dll', 'libxess_fg.dll', 'libxell.dll') {
             $dst = "$package/$dll"
-            Invoke-WebRequest "$xessBase/$dll" -OutFile $dst
-            if ((Get-Item -LiteralPath $dst).Length -le 0) { throw "Failed to fetch $dll" }
+            curl.exe -fsSL --retry 5 --retry-delay 5 --retry-all-errors "$xessBase/$dll" -o $dst
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $dst) -or (Get-Item -LiteralPath $dst).Length -lt 100000) {
+              throw "Failed to fetch $dll (exit $LASTEXITCODE)"
+            }
           }
           $zip = "build/GOW3rehooked-Windows-x86_64$suffix$env:PACKAGE_SUFFIX.zip"
           Compress-Archive -Path "$package/*" -DestinationPath $zip -CompressionLevel Optimal

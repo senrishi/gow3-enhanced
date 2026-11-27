@@ -7,6 +7,7 @@
 #include <cstdlib>
 #ifdef _WIN32
 #include <windows.h>
+#include <vulkan/vulkan_win32.h>
 #endif
 #ifndef _WIN32
 #include <dlfcn.h>

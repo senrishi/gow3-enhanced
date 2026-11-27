@@ -5,6 +5,7 @@
 #pragma once
 #include "main/host.h"
 #include <vulkan/vulkan.h>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>

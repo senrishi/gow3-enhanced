@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Frame generation depth & velocity preparation: copies depth to R32F and zeroes unvectorized
+// character motion vectors via stencil so optical flow takes over instead of ghosting Kratos.
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform texture2D depth_tex;
+layout(binding = 1, r32f) uniform writeonly image2D depth_out;
+layout(binding = 2) uniform texture2D motion_tex;
+layout(binding = 3) uniform texture2D character_mask;
+layout(binding = 4, rg16f) uniform writeonly image2D motion_out;
+
+layout(push_constant) uniform Params {
+    uint use_mask;
+};
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, imageSize(depth_out)))) {
+        return;
+    }
+    const float depth = texelFetch(depth_tex, pixel, 0).r;
+    imageStore(depth_out, pixel, vec4(depth));
+    vec2 motion = texelFetch(motion_tex, pixel, 0).rg;
+    if (use_mask != 0 && texelFetch(character_mask, pixel, 0).r > 0.5) {
+        motion = vec2(0.0);
+    }
+    imageStore(motion_out, pixel, vec4(motion, 0.0, 0.0));
+}

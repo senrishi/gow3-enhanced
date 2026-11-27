@@ -10,7 +10,10 @@ namespace Gow3 {
 enum class DisplayMode { Windowed, Borderless, Fullscreen };
 enum class VSync { Fifo, Mailbox, Off }; // swapchain present mode
 enum class AntiAliasing { None, Cmaa2 };
-enum class ScalingFilter { Bilinear, Fsr1 };
+enum class ScalingFilter { Bilinear, Fsr1, Taa, Fsr3, Fsr4, Xess };
+enum class UpscaleQuality { Native, Quality, Balanced, Performance };
+enum class FrameGeneration { Off, Fsr3, XessMfg2x, XessMfg3x, XessMfg4x };
+enum class MemoryMode { Auto, LowRam, Standard };
 enum class ShaderRecompilation { Sync, Async };
 enum class ShaderMechanism { Jit, Aot };
 // Output resolutions of the resolution patches (God_of_War_III_Remastered.xml, kvicken + cuesta4).
@@ -73,6 +76,11 @@ struct Config {
     bool nvidia_reflex = false;
     AntiAliasing anti_aliasing = AntiAliasing::None;
     ScalingFilter scaling_filter = ScalingFilter::Bilinear;
+    UpscaleQuality upscale_quality = UpscaleQuality::Native;
+    unsigned sharpness = 75;                // 0..100 sharpening strength for temporal upscalers / RCAS
+    FrameGeneration frame_generation = FrameGeneration::Off;
+    bool intel_xell = true;                 // Intel Low Latency (pairs with XeSS-FG or Intel GPUs)
+    MemoryMode memory_mode = MemoryMode::Auto;
     ShaderRecompilation shader_recompilation = ShaderRecompilation::Async;
     ShaderMechanism shader_mechanism = ShaderMechanism::Aot;
     bool lazy_aot = true;                   // AOT builds a fixed quarter of all WAD variants per eligible launch
@@ -88,6 +96,60 @@ struct Config {
     bool remove_motion_blur = false;
     bool remove_dof_spartan = false;
 };
+
+inline constexpr bool IsTemporalScaler(ScalingFilter filter) {
+    return filter == ScalingFilter::Taa || filter == ScalingFilter::Fsr3 ||
+           filter == ScalingFilter::Fsr4 || filter == ScalingFilter::Xess;
+}
+
+inline constexpr bool IsXessMfg(FrameGeneration fg) {
+    return fg == FrameGeneration::XessMfg2x || fg == FrameGeneration::XessMfg3x || fg == FrameGeneration::XessMfg4x;
+}
+
+inline constexpr unsigned EffectiveMsaa(const Config& config) {
+    return NeedsSceneCapture(config) ? 1u : config.msaa;
+}
+
+inline constexpr unsigned FgMultiplier(FrameGeneration fg) {
+    switch (fg) {
+    case FrameGeneration::Fsr3:
+    case FrameGeneration::XessMfg2x: return 2u;
+    case FrameGeneration::XessMfg3x: return 3u;
+    case FrameGeneration::XessMfg4x: return 4u;
+    default: return 1u;
+    }
+}
+
+inline constexpr bool NeedsSceneCapture(const Config& config) {
+    return IsTemporalScaler(config.scaling_filter) || config.frame_generation != FrameGeneration::Off;
+}
+
+struct RenderResolution {
+    int width, height;
+    unsigned arena, dmem_mb;
+};
+
+inline constexpr RenderResolution EffectiveRenderResolution(const Config& config) {
+    const auto& out = Resolutions[config.resolution < Resolutions.size() ? config.resolution : NativeResolution];
+    const bool supports_scale = config.scaling_filter == ScalingFilter::Fsr3 ||
+                                config.scaling_filter == ScalingFilter::Fsr4 ||
+                                config.scaling_filter == ScalingFilter::Xess;
+    if (!supports_scale || config.upscale_quality == UpscaleQuality::Native) {
+        return {out.width, out.height, out.arena, out.dmem_mb};
+    }
+    int num = 2, den = 3; // Quality: 1.5x downscale (2/3)
+    if (config.upscale_quality == UpscaleQuality::Balanced) { num = 10; den = 17; }
+    else if (config.upscale_quality == UpscaleQuality::Performance) { num = 1; den = 2; }
+    int w = std::max(854, ((out.width * num / den) + 8) & ~15);
+    int h = std::max(480, ((w * out.height / out.width) + 2) & ~3);
+    if (w >= out.width || h >= out.height) return {out.width, out.height, out.arena, out.dmem_mb};
+    const unsigned arena = w <= 1920 ? 0x70u : w <= 2560 ? 0x78u : w <= 3200 ? 0x82u : 0x8eu;
+    return {w, h, arena, CalculateExtraDmemMb(arena)};
+}
+
+unsigned SystemRamMb();
+bool EffectiveLowRam(MemoryMode mode);
+
 Config LoadConfig(const std::filesystem::path& path);
 void SaveMenuConfig(const std::filesystem::path& path, const Config& config);
 void SaveExtrasConfig(const std::filesystem::path& path, const Config& config);

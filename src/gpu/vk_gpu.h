@@ -45,6 +45,28 @@ struct Surface {
     std::uint32_t w = 0, h = 0;
 };
 
+// Captured HUDless scene + camera/motion/depth buffers for temporal upscalers and frame generation.
+struct SceneBundle {
+    std::uint64_t frame_id = 0;
+    std::uint64_t target_base = 0;
+    VkImage hudless_image = VK_NULL_HANDLE;
+    VkFormat hudless_format = VK_FORMAT_UNDEFINED;
+    VkImage depth_image = VK_NULL_HANDLE;      // R32_SFLOAT
+    VkImage motion_image = VK_NULL_HANDLE;     // R16G16_SFLOAT (upscalers: camera MV)
+    VkImage fg_motion_image = VK_NULL_HANDLE;  // R16G16_SFLOAT (FG: masked MV on characters)
+    VkImage reactive_image = VK_NULL_HANDLE;   // R8_UNORM (stencil reactive mask)
+    std::uint32_t width = 0, height = 0;
+    std::array<float, 2> jitter{};
+    std::array<float, 4> viewport{};
+    std::array<float, 2> depth_range{};
+    std::array<float, 16> reproject{};
+    std::array<float, 16> view_proj{};
+    float proj_m11 = 0.0f;
+    bool gl_clip = false;
+    bool reset_history = true;
+    bool valid = false;
+};
+
 // CPU view of guest memory: pointer to `size` readable bytes at `addr`, or null. It refers to the caller's callable, which
 // outlives the Submit it is passed to (no copy, no allocation, one indirect call).
 class CpuRead {
@@ -141,6 +163,8 @@ public:
     bool Init(const External& device, std::string& error);
     void SetAnisotropy(unsigned level);
     void SetMotionBlurFrameTime(float seconds);
+    void SetTemporalConfig(bool jitter, bool capture_scene);
+    bool LatestScene(std::uint64_t target_base, SceneBundle& out);
 
     // ---- Guest memory, occlusion queries and display surfaces ----
     // Guest memory the GPU may read; staged and copied to the mirror at the next Submit. True when any of it changed.

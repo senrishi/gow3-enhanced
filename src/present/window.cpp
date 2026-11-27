@@ -269,7 +269,7 @@ void Open(const Config& config, bool splash) {
     if (!window) throw std::runtime_error(std::string("SDL_CreateWindow: ") + SDL_GetError());
     if (sets_mode) SetDisplayMode(config), SDL_ShowWindow(window);
     SetGameIcon();
-    Vulkan::Initialize(window);
+    Vulkan::Initialize(window, config);
     ImGui::Core::Initialize(window);
     Presenter::Initialize(window, config);
     Splash::Show(!config.skip_intro, splash);

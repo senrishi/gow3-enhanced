@@ -24,6 +24,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include "gpu/camera_vp.h"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX  // TEMP fault (framecap builds without these)
@@ -139,6 +140,44 @@ struct Renderer::Impl {
     std::unordered_map<u64, u64> orb_hash_cache;
     static u64 OrbShaderHash(u64 prog, const CpuRead& cpu);
     bool ShouldSkipMotionBlur(const CpuRead& cpu);
+    u64 CachedOrbHash(u64 prog, const CpuRead& cpu) {
+        if (!prog) return 0;
+        auto [it, fresh] = orb_hash_cache.try_emplace(prog, 0);
+        if (fresh) it->second = OrbShaderHash(prog, cpu);
+        return it->second;
+    }
+    std::atomic<bool> temporal_jitter{false};
+    std::atomic<bool> scene_capture_on{false};
+    bool frame_jitter = false;
+    bool frame_capture_scene = false;
+    u32 jitter_phase = 0;
+    CameraVp::FrameData prev_cam{};
+    CameraVp::FrameData frame_cam{};
+    u64 scene_depth_base = 0;
+    bool composite_found = false;
+    Pos composite_pos{SIZE_MAX, SIZE_MAX};
+    bool scene_captured_this_frame = false;
+    struct SceneBuffers {
+        u32 w = 0, h = 0;
+        VkFormat color_fmt = VK_FORMAT_UNDEFINED;
+        Tex hudless{};
+        Tex depth_r32{};
+        Tex motion{};
+        Tex fg_motion{};
+        Tex reactive{};
+    } sc_buf[2]{};
+    VkDescriptorSetLayout sc_mv_set = VK_NULL_HANDLE, sc_react_set = VK_NULL_HANDLE, sc_fgd_set = VK_NULL_HANDLE;
+    VkPipelineLayout sc_mv_layout = VK_NULL_HANDLE, sc_react_layout = VK_NULL_HANDLE, sc_fgd_layout = VK_NULL_HANDLE;
+    VkPipeline sc_mv_pl = VK_NULL_HANDLE, sc_react_pl = VK_NULL_HANDLE, sc_fgd_pl = VK_NULL_HANDLE;
+    std::mutex scene_lock;
+    SceneBundle staged_scene{};
+    SceneBundle published_scenes[2]{};
+    u64 latest_scene_slot = ~0ull;
+    void SetupSceneCapture();
+    void DestroySceneCapture();
+    bool EnsureSceneResources(u32 idx, u32 w, u32 h, VkFormat color_fmt);
+    void CaptureCameraFromWalk(const CpuRead& cpu, u32 vert_count);
+    void RecordSceneCapture(VkCommandBuffer cmd, const Target* hudless, const Target* depth_target, const CpuRead& cpu);
     VkDevice dev = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
     u32 family = 0;
@@ -484,6 +523,8 @@ struct Renderer::Impl {
         Tex stencil_copy{};
         Tex storage_copy{};  // a dispatch's storage image when the driver gives the target's format none (Intel SRGB): copied in and back
         std::vector<VkImageView> owned_views;            // image views created for `views`
+        mutable VkImageView depth_read_view = VK_NULL_HANDLE;
+        mutable VkImageView stencil_read_view = VK_NULL_HANDLE;
     };
     std::mutex targets_lock;  // `targets` insertions vs FindTarget from other threads
     std::map<std::tuple<u64, u32, u32, VkFormat, u32>, Target> targets;

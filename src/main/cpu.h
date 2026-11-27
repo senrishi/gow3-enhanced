@@ -13,6 +13,7 @@
 #else
 #include <fstream>
 #include <set>
+#include <string>
 #include <thread>
 #include <sched.h>
 #include <sys/resource.h>
@@ -103,10 +104,25 @@ inline const Plan plan = [] {
     // for a recording time that only falls as 1/n, so the count stops at eight. GOW3_RECORD_THREADS forces it (1: serial).
     const char* forced = DebugOption("GOW3_RECORD_THREADS");
     p.recorders = forced ? std::clamp(std::atoi(forced), 1, 32) : std::clamp(p.cores, 2u, 8u);
-    p.shader_threads = p.logical;  // independent programs: every processor
+    unsigned ram_mb = 0;
+#ifdef _WIN32
+    if (MEMORYSTATUSEX ms{sizeof(ms)}; GlobalMemoryStatusEx(&ms)) ram_mb = unsigned(ms.ullTotalPhys >> 20);
+#else
+    if (std::ifstream mi("/proc/meminfo"); mi) {
+        std::string key;
+        unsigned long long kb = 0;
+        while (mi >> key >> kb) {
+            if (key == "MemTotal:") { ram_mb = unsigned(kb >> 10); break; }
+            std::string rest;
+            std::getline(mi, rest);
+        }
+    }
+#endif
+    const bool low_ram = ram_mb > 0 && ram_mb <= 9216;
+    p.shader_threads = low_ram ? std::clamp(p.logical, 2u, 4u) : p.logical;  // avoid compiler RAM spikes on 8 GB hosts
     // A frame thread costs a picture of latency, which the game's 24-30 slot queue has to absorb.
-    // On <=4-core CPUs, keep one frame thread per physical core so cutscenes do not starve audio and game threads.
-    p.decode_threads = std::clamp(p.cores <= 4 ? p.cores : p.logical, 2u, 16u);
+    // On <=4-core or 8 GB RAM CPUs, keep decode thread memory/overhead bounded.
+    p.decode_threads = low_ram ? std::clamp(p.cores, 2u, 4u) : std::clamp(p.cores <= 4 ? p.cores : p.logical, 2u, 16u);
     const auto off = [](const char* name) { const char* e = std::getenv(name); return e && !std::strcmp(e, "0"); };
     p.priority = !off("GOW3_CPU_PRIORITY");
 #ifdef _WIN32

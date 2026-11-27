@@ -1644,6 +1644,8 @@ void Renderer::Impl::DestroyTextures() {
         for (auto& [f, v] : t.attach)
             if (v != t.t.view) vkDestroyImageView(dev, v, nullptr);
         free_tex(t.t);
+        if (t.depth_read_view) vkDestroyImageView(dev, t.depth_read_view, nullptr);
+        if (t.stencil_read_view) vkDestroyImageView(dev, t.stencil_read_view, nullptr);
         if (t.stencil_copy.img) free_tex(t.stencil_copy);
         if (t.storage_copy.img) free_tex(t.storage_copy);
     }

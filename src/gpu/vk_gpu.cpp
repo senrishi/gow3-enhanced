@@ -12,6 +12,33 @@
 
 namespace Gpu {
 namespace {
+#ifndef GOW3_OFFLINE
+constexpr u32 kCameraMotionVpSpv[]{
+#include "camera_motion_vp_spv.inc"
+};
+constexpr u32 kStencilReactiveSpv[]{
+#include "stencil_reactive_spv.inc"
+};
+constexpr u32 kFgDepthSpv[]{
+#include "fg_depth_spv.inc"
+};
+
+struct MotionPush {
+    float reproject[16];
+    float size[2];
+    float jitter[2];
+    float depth_range[2];
+    float viewport[4];
+};
+static_assert(sizeof(MotionPush) == 104);
+
+struct ReactivePush {
+    u32 world;
+    float value;
+    u32 preserve;
+};
+#endif
+
 // ---- Draw-state & shadow-projection helpers ----
 
 // SDK clear: a clip-space rectangle without vertex fetches, and four uniform color components packed to half floats.
@@ -284,6 +311,7 @@ bool Renderer::Impl::Setup(std::string& error) {
     }
     if (caps.path == ShaderPath::Gpl) SetupGplGlobals();
     if (!SetupClearRect(error)) return false;
+    SetupSceneCapture();
     GOW3_DIAG TempDeviceReport(fp);
     ShaderCache::Instance().SetPrepare([this](u64 key, u64 binary, u32 stage) { return Prepare(key, binary, stage); });
     if (ShaderCache::Instance().Enabled() && ShaderCache::Instance().Kind() == CacheKind::Aot) AotBuild();  // the game waits for the build
@@ -342,6 +370,7 @@ Renderer::~Renderer() {
     for (auto& [k, p] : d->gpl_foi)
         if (p) vkDestroyPipeline(d->dev, p, nullptr);
     if (d->q_stat) vkDestroyQueryPool(d->dev, d->q_stat, nullptr), vkDestroyQueryPool(d->dev, d->q_occ, nullptr);
+    d->DestroySceneCapture();
     d->DestroyTextures();
     for (int k = 0; k < 2; ++k, d->SwapFrame()) {
         for (auto* v : {&d->stage, &d->stage_dev, &d->frame_temp})
@@ -384,6 +413,29 @@ void Renderer::SetAnisotropy(unsigned level) {
 }
 void Renderer::SetMotionBlurFrameTime(float seconds) {
     d->motion_blur_rate = seconds >= 0.00001f && std::isfinite(seconds) ? std::max(1.f, 1.f / (59.94f * seconds)) : 1.f;
+}
+void Renderer::SetTemporalConfig(bool jitter, bool capture_scene) {
+    d->temporal_jitter.store(jitter, std::memory_order_relaxed);
+    d->scene_capture_on.store(capture_scene, std::memory_order_relaxed);
+}
+bool Renderer::LatestScene(std::uint64_t target_base, SceneBundle& out) {
+    std::scoped_lock lock(d->scene_lock);
+    for (u32 n = 0; n < 2; ++n) {
+        const u64 idx = (d->latest_scene_slot + n) & 1u;
+        const SceneBundle& b = d->published_scenes[idx];
+        if (b.valid && b.hudless_image != VK_NULL_HANDLE && target_base && b.target_base == target_base) {
+            out = b;
+            return true;
+        }
+    }
+    if (d->latest_scene_slot < 2) {
+        const SceneBundle& b = d->published_scenes[d->latest_scene_slot];
+        if (b.valid && b.hudless_image != VK_NULL_HANDLE) {
+            out = b;
+            return true;
+        }
+    }
+    return false;
 }
 const std::vector<const std::uint32_t*>* Renderer::Effects() const { return d->effects_whole ? &d->effects : nullptr; }
 Stats& Renderer::GetStats() {
@@ -655,8 +707,17 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     const bool gl_clip = !(clip >> 19 & 1);
     const float xs = vte & 1 ? F(ctx[0x10F]) : 1.0f, xo = vte & 2 ? F(ctx[0x110]) : 0.0f, ys = vte & 4 ? F(ctx[0x111]) : 1.0f,
                 yo = vte & 8 ? F(ctx[0x112]) : 0.0f, zs = vte & 16 ? F(ctx[0x113]) : 1.0f, zo = vte & 32 ? F(ctx[0x114]) : 0.0f;
-    const VkViewport vp{xo - xs, yo - ys, 2 * xs, 2 * ys, std::clamp(gl_clip ? zo - zs : zo, 0.0f, 1.0f), std::clamp(zo + zs, 0.0f, 1.0f)};
+    VkViewport vp{xo - xs, yo - ys, 2 * xs, 2 * ys, std::clamp(gl_clip ? zo - zs : zo, 0.0f, 1.0f), std::clamp(zo + zs, 0.0f, 1.0f)};
     if (vp.width <= 0 || vp.height == 0) return Count(stats.skipped), Note("degenerate viewport skipped");
+    const u32 vert_count = op == 0x2D ? b[0] : op == 0x27 ? b[3] : b[2];
+    const u32 draw_inst = std::max(1u, instances);
+    if (frame_jitter && depth && depth->samples == 1 && depth->w >= 640 && depth->w > depth->h &&
+        vp.width >= 640.0f && vp.width > std::abs(vp.height) &&
+        (!composite_found || Pos{walk_seg, walk_pos} < composite_pos) &&
+        (vert_count > 4 || draw_inst > 1)) {
+        vp.x += frame_cam.jitter[0];
+        vp.y += frame_cam.jitter[1];
+    }
     auto tl = [&](u32 r) { return std::pair<int, int>((int)(r & 0x7FFF), (int)(r >> 16 & 0x7FFF)); };
     auto [x0, y0] = tl(ctx[0x00C]);
     auto [x1, y1] = tl(ctx[0x00D]);
@@ -1124,6 +1185,27 @@ void Renderer::Impl::Draw(u32 op, const u32* b, const CpuRead& cpu) {
     for (u32 k = 0; k < color_count; ++k)  // the blend memo holds this draw's masks up to color_count only
         if (bs.mask[k] && (ctx[0x318 + k * 15 + 5] & 0x1F) == 8) WriteBackTarget(*color[k], ((ctx[0x319 + k * 15] & 0x7FF) + 1) * 8, area);
     WriteBack();
+    if (frame_capture_scene && composite_found && Pos{walk_seg, walk_pos} == composite_pos &&
+        color[0] && color[0]->samples == 1 && color[0]->w >= 640 && color[0]->w > color[0]->h) {
+        const Target* z_src = depth;
+        if (!z_src || z_src->w != color[0]->w || z_src->h != color[0]->h || z_src->samples != 1) {
+            std::scoped_lock lock(targets_lock);
+            if (scene_depth_base) {
+                TargetsAt(scene_depth_base, [&](const Target& t) {
+                    if (t.depth && t.samples == 1 && t.w == color[0]->w && t.h == color[0]->h) z_src = &t;
+                });
+            }
+            if (!z_src) {
+                for (const auto& [k, t] : targets) {
+                    if (t.depth && t.samples == 1 && t.w == color[0]->w && t.h == color[0]->h && t.rendered == frame) {
+                        z_src = &t;
+                        break;
+                    }
+                }
+            }
+        }
+        RecordSceneCapture(cmd, color[0], z_src, cpu);
+    }
     Count(stats.draws);
 }
 
@@ -1347,6 +1429,15 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
     r.mb_seen_blur = false;
     r.skipped_draws.clear();
     r.orb_hash_cache.clear();
+    r.frame_jitter = r.temporal_jitter.load(std::memory_order_relaxed);
+    r.frame_capture_scene = r.scene_capture_on.load(std::memory_order_relaxed) || r.frame_jitter;
+    r.frame_cam = {};
+    if (r.frame_jitter) r.frame_cam.jitter = CameraVp::HaltonJitter(r.jitter_phase);
+    r.scene_depth_base = 0;
+    r.composite_found = false;
+    r.composite_pos = {SIZE_MAX, SIZE_MAX};
+    r.scene_captured_this_frame = false;
+    r.staged_scene = {};
     // The deferred spans out to whole pages (the game's arenas are 128-byte aligned), merged where they meet, as far as the
     // recording threads' bitmaps reach (any other span is staged whole after recording).
     std::vector<std::pair<u64, u64>> spans;
@@ -1459,15 +1550,27 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
             switch (op) {
             case 0x27:
             case 0x2D:
-            case 0x35:
+            case 0x35: {
                 if (r.ShouldSkipMotionBlur(cpu)) {
                     r.Count(r.stats.skipped);
                     break;
+                }
+                if (r.frame_jitter || r.frame_capture_scene) {
+                    const u32 vert_count = op == 0x2D ? b[0] : op == 0x27 ? b[3] : b[2];
+                    if (!r.frame_cam.valid) r.CaptureCameraFromWalk(cpu, vert_count);
+                    if (r.frame_capture_scene && !r.composite_found && r.ctx[0x318]) {
+                        const u64 ps_addr = (u64)(r.sh[0x08] | (u64)r.sh[0x09] << 32) << 8;
+                        if (r.CachedOrbHash(ps_addr, cpu) == kCompositeOrbHash) {
+                            r.composite_found = true;
+                            r.composite_pos = {si, i};
+                        }
+                    }
                 }
                 if (const auto c = r.CopyRange(); c.second) r.CopyQueries(c);
                 r.RegisterStencil();
                 r.walk_seg = si, r.walk_pos = i, r.Draw(op, b, cpu);
                 break;
+            }
             case 0x15: r.walk_seg = si, r.walk_pos = i, r.Dispatch(b, cpu); break;
             case 0x46:
                 if (const u64 q = r.QueryBlock(b)) {
@@ -1535,12 +1638,25 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
                 r.Count(r.stats.skipped);
                 return;
             }
+            bool is_composite = false;
+            if (draw && (r.frame_jitter || r.frame_capture_scene)) {
+                const u32 vert_count = op == 0x2D ? b[0] : op == 0x27 ? b[3] : b[2];
+                if (!r.frame_cam.valid) r.CaptureCameraFromWalk(cpu, vert_count);
+                if (r.frame_capture_scene && !r.composite_found && r.ctx[0x318]) {
+                    const u64 ps_addr = (u64)(r.sh[0x08] | (u64)r.sh[0x09] << 32) << 8;
+                    if (r.CachedOrbHash(ps_addr, cpu) == kCompositeOrbHash) {
+                        r.composite_found = true;
+                        r.composite_pos = {si, i};
+                        is_composite = true;
+                    }
+                }
+            }
             if (draw) r.RegisterStencil();
             const u64 query = op == 0x46 ? r.QueryBlock(b) : 0;
             if (op == 0x46 && r.MeshDump(b)) return r.MeshQuery(b, !r.blocks.empty() && r.blocks.back().serial);
             if (!draw && op != 0x15 && !query) return;
             const auto copy = draw ? r.CopyRange() : std::pair<u32, u32>{};  // a predicated draw's queries, before it
-            if (op == 0x15 || query || r.query_open || linear()) {
+            if (op == 0x15 || query || r.query_open || linear() || is_composite) {
                 if (r.blocks.empty() || !r.blocks.back().serial) open({si, i}, true);
                 if (copy.second) r.CopyQueries(copy);
                 r.walk_seg = si, r.walk_pos = i;
@@ -1778,6 +1894,22 @@ void Renderer::Submit(std::span<const Segment> chain, const CpuRead& cpu, std::s
         temp_call = "readback submit", r.TempLost("readback submit", vkQueueSubmit(r.rbq, 1, &ri, r.fence)), temp_call = nullptr;
     }
     const auto temp_submitted = DiagNow();
+    {
+        std::scoped_lock lock(r.scene_lock);
+        if (r.scene_captured_this_frame) {
+            r.published_scenes[r.slot] = r.staged_scene;
+            r.latest_scene_slot = r.slot;
+        } else {
+            r.published_scenes[r.slot].valid = false;
+            if (r.latest_scene_slot == r.slot) r.latest_scene_slot = ~0ull;
+        }
+    }
+    if (r.scene_captured_this_frame) {
+        if (r.frame_jitter) r.jitter_phase = (r.jitter_phase + 1u) % 16u;
+        if (r.frame_cam.valid) r.prev_cam = r.frame_cam;
+    } else if (!r.frame_cam.valid) {
+        r.prev_cam.valid = false;
+    }
     r.Retire();
     r.Reap();
     const auto t_retired = DiagNow();
@@ -2047,5 +2179,284 @@ void Renderer::Impl::CollectTraceProbes() {
         Report(std::format("Index probe: frame {}, {} indexed draws, {} with readable indices{}", frame, index_probes.size(), readable, s));
         index_probes.clear();
     }
+}
+
+void Renderer::Impl::SetupSceneCapture() {
+#ifndef GOW3_OFFLINE
+    auto make_compute = [&](std::span<const VkDescriptorSetLayoutBinding> bindings, u32 push_bytes, std::span<const u32> spirv,
+                            VkDescriptorSetLayout& dsl, VkPipelineLayout& pl_layout, VkPipeline& pl) {
+        VkDescriptorSetLayoutCreateInfo dci{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr,
+                                            VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, (u32)bindings.size(), bindings.data()};
+        if (vkCreateDescriptorSetLayout(dev, &dci, nullptr, &dsl) != VK_SUCCESS) return false;
+        VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes};
+        VkPipelineLayoutCreateInfo plci{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl, push_bytes ? 1u : 0u,
+                                        push_bytes ? &pcr : nullptr};
+        if (vkCreatePipelineLayout(dev, &plci, nullptr, &pl_layout) != VK_SUCCESS) return false;
+        VkShaderModule mod = VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo smci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0, spirv.size_bytes(), spirv.data()};
+        if (vkCreateShaderModule(dev, &smci, nullptr, &mod) != VK_SUCCESS) return false;
+        VkComputePipelineCreateInfo cpci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cpci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, mod, "main"};
+        cpci.layout = pl_layout;
+        const VkResult res = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpci, nullptr, &pl);
+        vkDestroyShaderModule(dev, mod, nullptr);
+        return res == VK_SUCCESS;
+    };
+
+    const VkDescriptorSetLayoutBinding mv_b[]{{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+                                              {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT}};
+    make_compute(mv_b, sizeof(MotionPush), kCameraMotionVpSpv, sc_mv_set, sc_mv_layout, sc_mv_pl);
+
+    const VkDescriptorSetLayoutBinding react_b[]{{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+                                                 {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT}};
+    make_compute(react_b, sizeof(ReactivePush), kStencilReactiveSpv, sc_react_set, sc_react_layout, sc_react_pl);
+
+    const VkDescriptorSetLayoutBinding fgd_b[]{{0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+                                               {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+                                               {2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+                                               {3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+                                               {4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT}};
+    make_compute(fgd_b, sizeof(u32), kFgDepthSpv, sc_fgd_set, sc_fgd_layout, sc_fgd_pl);
+#endif
+}
+
+void Renderer::Impl::DestroySceneCapture() {
+#ifndef GOW3_OFFLINE
+    for (u32 i = 0; i < 2; ++i) {
+        auto& b = sc_buf[i];
+        FreeImage(b.hudless);
+        FreeImage(b.depth_r32);
+        FreeImage(b.motion);
+        FreeImage(b.fg_motion);
+        FreeImage(b.reactive);
+        b = {};
+    }
+    for (VkPipeline p : {sc_mv_pl, sc_react_pl, sc_fgd_pl})
+        if (p) vkDestroyPipeline(dev, p, nullptr);
+    for (VkPipelineLayout l : {sc_mv_layout, sc_react_layout, sc_fgd_layout})
+        if (l) vkDestroyPipelineLayout(dev, l, nullptr);
+    for (VkDescriptorSetLayout d : {sc_mv_set, sc_react_set, sc_fgd_set})
+        if (d) vkDestroyDescriptorSetLayout(dev, d, nullptr);
+    sc_mv_pl = sc_react_pl = sc_fgd_pl = VK_NULL_HANDLE;
+    sc_mv_layout = sc_react_layout = sc_fgd_layout = VK_NULL_HANDLE;
+    sc_mv_set = sc_react_set = sc_fgd_set = VK_NULL_HANDLE;
+#endif
+}
+
+bool Renderer::Impl::EnsureSceneResources(u32 idx, u32 w, u32 h, VkFormat color_fmt) {
+#ifndef GOW3_OFFLINE
+    auto& b = sc_buf[idx];
+    if (b.w == w && b.h == h && b.color_fmt == color_fmt && b.hudless.img && b.depth_r32.img &&
+        b.motion.img && b.fg_motion.img && b.reactive.img)
+        return true;
+    FreeImage(b.hudless);
+    FreeImage(b.depth_r32);
+    FreeImage(b.motion);
+    FreeImage(b.fg_motion);
+    FreeImage(b.reactive);
+    b = {.w = w, .h = h, .color_fmt = color_fmt};
+    b.hudless = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, color_fmt, w, h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
+    b.depth_r32 = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32_SFLOAT, w, h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                            VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
+    b.motion = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16_SFLOAT, w, h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
+    b.fg_motion = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16_SFLOAT, w, h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                            VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
+    b.reactive = MakeImage(VK_IMAGE_TYPE_2D, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8_UNORM, w, h, 1, 1, VK_SAMPLE_COUNT_1_BIT,
+                           VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, true);
+    return b.hudless.img && b.depth_r32.img && b.motion.img && b.fg_motion.img && b.reactive.img;
+#else
+    return false;
+#endif
+}
+
+void Renderer::Impl::CaptureCameraFromWalk(const CpuRead& cpu, u32 vert_count) {
+#ifndef GOW3_OFFLINE
+    const u32 depth_control = ctx[0x200];
+    const bool z_write = (depth_control >> 2) & 1;
+    const u32 z_fmt = ctx[0x010] & 3;
+    if (!z_write || !z_fmt || vert_count <= 6 || (ctx[0x000] & 3)) return;
+    // Depth pre-pass has no active color writes (either col_format == 0 or target_mask == 0).
+    if ((ctx[0x1C5] != 0) && (ctx[0x08E] != 0)) return;
+    u32 w = db_extent ? (db_extent & 0xFFFF) : ((ctx[0x016] & 0x7FF) + 1) * 8;
+    u32 h = db_extent ? (db_extent >> 16) : (((ctx[0x016] >> 11) & 0x7FF) + 1) * 8;
+    if (w < 640 || w <= h) return;
+
+    const u64 vs_addr = (u64)(sh[0x48] | (u64)sh[0x49] << 32) << 8;
+    if (!vs_addr) return;
+    static thread_local Prepared cam_prep{};
+    if (!Identify(Gcn::Stage::Vertex, vs_addr, &sh[0x4C], cpu, sh[0x4A], sh[0x4B], false, cam_prep) || !cam_prep.slots)
+        return;
+
+    std::array<float, 16> vp_mat{};
+    float m11 = 0.0f;
+    bool found = false;
+    for (size_t k = 0; k < cam_prep.slots->size() && !found; ++k) {
+        if ((*cam_prep.slots)[k].kind != Gcn::SlotKind::Buffer) continue;
+        const u32* w_desc = cam_prep.desc[k];
+        if (!w_desc) continue;
+        const u64 base = (u64)(w_desc[1] & 0xFFFF) << 32 | w_desc[0];
+        const u32 stride = (w_desc[1] >> 16) & 0x3FFF;
+        const u64 bytes = std::min<u64>(4096, stride ? u64(stride) * w_desc[2] : u64(w_desc[2]));
+        if (bytes < 64) continue;
+        const auto* f = reinterpret_cast<const float*>(cpu(base, bytes));
+        if (!f) continue;
+        const size_t floats = bytes / 4;
+        for (size_t off = 0; off + 16 <= floats; off += 4) {
+            if (CameraVp::LooksLikeViewProjection(f + off, vp_mat, m11)) {
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) return;
+
+    const u32 vte = ctx[0x206], clip = ctx[0x204];
+    frame_cam.gl_clip = !(clip >> 19 & 1);
+    const float xs = vte & 1 ? F(ctx[0x10F]) : 1.0f, xo = vte & 2 ? F(ctx[0x110]) : 0.0f;
+    const float ys = vte & 4 ? F(ctx[0x111]) : 1.0f, yo = vte & 8 ? F(ctx[0x112]) : 0.0f;
+    const float zs = vte & 16 ? F(ctx[0x113]) : 1.0f, zo = vte & 32 ? F(ctx[0x114]) : 0.0f;
+    frame_cam.viewport = {xs, ys, xo, yo};
+    frame_cam.depth_range = {zs, zo};
+    frame_cam.width = w;
+    frame_cam.height = h;
+    frame_cam.proj_m11 = m11;
+    frame_cam.view_proj = vp_mat;
+    frame_cam.valid = true;
+    scene_depth_base = (u64)ctx[0x014] << 8;
+#endif
+}
+
+void Renderer::Impl::RecordSceneCapture(VkCommandBuffer cmd_buf, const Target* hudless, const Target* depth_target, const CpuRead&) {
+#ifndef GOW3_OFFLINE
+    if (!hudless || !sc_mv_pl || !sc_react_pl || !sc_fgd_pl || !PushDescriptors) return;
+    EndRendering();
+    const u32 idx = slot & 1u;
+    const u32 w = hudless->w, h = hudless->h;
+    const bool first_alloc = !sc_buf[idx].hudless.img || sc_buf[idx].w != w || sc_buf[idx].h != h || sc_buf[idx].color_fmt != hudless->fmt;
+    if (!EnsureSceneResources(idx, w, h, hudless->fmt)) return;
+
+    auto& b = sc_buf[idx];
+    Barrier(cmd_buf, false);
+    if (first_alloc) {
+        for (VkImage img : {b.hudless.img, b.depth_r32.img, b.motion.img, b.fg_motion.img, b.reactive.img})
+            ToGeneral(cmd_buf, img, VK_IMAGE_ASPECT_COLOR_BIT);
+        StageBarrier(cmd_buf, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0,
+                     VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                     VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    }
+
+    const VkImageCopy copy_region{{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {}, {w, h, 1}};
+    vkCmdCopyImage(cmd_buf, hudless->t.img, VK_IMAGE_LAYOUT_GENERAL, b.hudless.img, VK_IMAGE_LAYOUT_GENERAL, 1, &copy_region);
+
+    bool reset_history = true;
+    std::array<float, 16> reproj = CameraVp::Identity();
+    if (depth_target && depth_target->t.img && frame_cam.valid) {
+        if (!depth_target->depth_read_view) {
+            depth_target->depth_read_view = View(depth_target->t.img, VK_IMAGE_VIEW_TYPE_2D, depth_target->fmt,
+                                                 {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}, {}, VK_IMAGE_USAGE_SAMPLED_BIT);
+        }
+        if (depth_target->stencil && !depth_target->stencil_read_view) {
+            depth_target->stencil_read_view = View(depth_target->t.img, VK_IMAGE_VIEW_TYPE_2D, depth_target->fmt,
+                                                   {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1}, {}, VK_IMAGE_USAGE_SAMPLED_BIT);
+        }
+        if (depth_target->depth_read_view) {
+            reproj = CameraVp::Reprojection(prev_cam, frame_cam, reset_history);
+            const u32 gx = (w + 7u) / 8u, gy = (h + 7u) / 8u;
+
+            // 1. Camera motion vectors (viewport + prev_vp * inv_curr_vp)
+            MotionPush mp{};
+            std::memcpy(mp.reproject, reproj.data(), sizeof(mp.reproject));
+            mp.size[0] = float(w), mp.size[1] = float(h);
+            mp.jitter[0] = frame_cam.jitter[0], mp.jitter[1] = frame_cam.jitter[1];
+            mp.depth_range[0] = frame_cam.depth_range[0], mp.depth_range[1] = frame_cam.depth_range[1];
+            std::memcpy(mp.viewport, frame_cam.viewport.data(), sizeof(mp.viewport));
+            const VkDescriptorImageInfo mv_di[2]{
+                {VK_NULL_HANDLE, depth_target->depth_read_view, VK_IMAGE_LAYOUT_GENERAL},
+                {VK_NULL_HANDLE, b.motion.view, VK_IMAGE_LAYOUT_GENERAL},
+            };
+            const VkWriteDescriptorSet mv_w[2]{
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &mv_di[0]},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &mv_di[1]},
+            };
+            vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, sc_mv_pl);
+            PushDescriptors(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, sc_mv_layout, 0, 2, mv_w);
+            vkCmdPushConstants(cmd_buf, sc_mv_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(mp), &mp);
+            vkCmdDispatch(cmd_buf, gx, gy, 1);
+
+            // 2. Stencil reactive mask (world stencil == 129)
+            const bool has_stencil = depth_target->stencil && depth_target->stencil_read_view != VK_NULL_HANDLE;
+            if (has_stencil) {
+                const ReactivePush rp{129u, 0.45f, 0u};
+                const VkDescriptorImageInfo r_di[2]{
+                    {VK_NULL_HANDLE, depth_target->stencil_read_view, VK_IMAGE_LAYOUT_GENERAL},
+                    {VK_NULL_HANDLE, b.reactive.view, VK_IMAGE_LAYOUT_GENERAL},
+                };
+                const VkWriteDescriptorSet r_w[2]{
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &r_di[0]},
+                    {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &r_di[1]},
+                };
+                vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, sc_react_pl);
+                PushDescriptors(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, sc_react_layout, 0, 2, r_w);
+                vkCmdPushConstants(cmd_buf, sc_react_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(rp), &rp);
+                vkCmdDispatch(cmd_buf, gx, gy, 1);
+            }
+
+            StageBarrier(cmd_buf, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
+
+            // 3. FG R32F depth + masked FG motion (zeroes camera MV on dynamic characters so optical flow takes over)
+            const u32 use_mask = has_stencil ? 1u : 0u;
+            const VkDescriptorImageInfo fgd_di[5]{
+                {VK_NULL_HANDLE, depth_target->depth_read_view, VK_IMAGE_LAYOUT_GENERAL},
+                {VK_NULL_HANDLE, b.depth_r32.view, VK_IMAGE_LAYOUT_GENERAL},
+                {VK_NULL_HANDLE, b.motion.view, VK_IMAGE_LAYOUT_GENERAL},
+                {VK_NULL_HANDLE, b.reactive.view, VK_IMAGE_LAYOUT_GENERAL},
+                {VK_NULL_HANDLE, b.fg_motion.view, VK_IMAGE_LAYOUT_GENERAL},
+            };
+            const VkWriteDescriptorSet fgd_w[5]{
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &fgd_di[0]},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &fgd_di[1]},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &fgd_di[2]},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &fgd_di[3]},
+                {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &fgd_di[4]},
+            };
+            vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, sc_fgd_pl);
+            PushDescriptors(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, sc_fgd_layout, 0, 5, fgd_w);
+            vkCmdPushConstants(cmd_buf, sc_fgd_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(use_mask), &use_mask);
+            vkCmdDispatch(cmd_buf, gx, gy, 1);
+        }
+    }
+
+    Barrier(cmd_buf, false);
+    dyn.pushed = false;
+
+    staged_scene = {
+        .frame_id = frame,
+        .target_base = hudless->base,
+        .hudless_image = b.hudless.img,
+        .hudless_format = hudless->fmt,
+        .depth_image = (depth_target && frame_cam.valid) ? b.depth_r32.img : VK_NULL_HANDLE,
+        .motion_image = (depth_target && frame_cam.valid) ? b.motion.img : VK_NULL_HANDLE,
+        .fg_motion_image = (depth_target && frame_cam.valid) ? b.fg_motion.img : VK_NULL_HANDLE,
+        .reactive_image = (depth_target && depth_target->stencil && frame_cam.valid) ? b.reactive.img : VK_NULL_HANDLE,
+        .width = w,
+        .height = h,
+        .jitter = frame_cam.jitter,
+        .viewport = frame_cam.viewport,
+        .depth_range = frame_cam.depth_range,
+        .reproject = reproj,
+        .view_proj = frame_cam.view_proj,
+        .proj_m11 = frame_cam.proj_m11,
+        .gl_clip = frame_cam.gl_clip,
+        .reset_history = reset_history,
+        .valid = true,
+    };
+    scene_captured_this_frame = true;
+#endif
 }
 } // namespace Gpu

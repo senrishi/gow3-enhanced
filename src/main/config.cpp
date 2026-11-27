@@ -8,8 +8,34 @@
 #include <set>
 #include <span>
 #include <stdexcept>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace Gow3 {
+unsigned SystemRamMb() {
+#ifdef _WIN32
+    MEMORYSTATUSEX ms{sizeof(ms)};
+    if (GlobalMemoryStatusEx(&ms)) return unsigned(ms.ullTotalPhys >> 20);
+#elif defined(__linux__)
+    std::ifstream meminfo("/proc/meminfo");
+    std::string key;
+    unsigned long long kb = 0;
+    std::string unit;
+    while (meminfo >> key >> kb >> unit) {
+        if (key == "MemTotal:") return unsigned(kb >> 10);
+    }
+#endif
+    return 0;
+}
+
+bool EffectiveLowRam(MemoryMode mode) {
+    if (mode == MemoryMode::LowRam) return true;
+    if (mode == MemoryMode::Standard) return false;
+    const unsigned ram_mb = SystemRamMb();
+    return ram_mb > 0 && ram_mb <= 9216;
+}
+
 namespace {
 std::string Trim(std::string_view text) {
     const auto start = text.find_first_not_of(" \t\r\n");
@@ -26,7 +52,10 @@ bool Boolean(std::string_view value, bool& out) {
 constexpr std::array<std::string_view, 3> DisplayModes{"windowed", "borderless", "fullscreen"};
 constexpr std::array<std::string_view, 3> VSyncModes{"fifo", "mailbox", "off"};
 constexpr std::array<std::string_view, 2> AntiAliasingModes{"none", "cmaa2"};
-constexpr std::array<std::string_view, 2> ScalingFilters{"bilinear", "fsr1"};
+constexpr std::array<std::string_view, 6> ScalingFilters{"bilinear", "fsr1", "taa", "fsr3", "fsr4", "xess"};
+constexpr std::array<std::string_view, 4> UpscaleQualities{"native", "quality", "balanced", "performance"};
+constexpr std::array<std::string_view, 5> FrameGenerations{"off", "fsr3", "xess_mfg_2x", "xess_mfg_3x", "xess_mfg_4x"};
+constexpr std::array<std::string_view, 3> MemoryModes{"auto", "low_ram", "standard"};
 constexpr std::array<std::string_view, 2> ShaderModes{"sync", "async"};
 constexpr std::array<std::string_view, 2> ShaderMechanisms{"jit", "aot"};
 
@@ -98,6 +127,18 @@ Config LoadConfig(const std::filesystem::path& path) {
         } else if (key == "scaling_filter") {
             if (value == "none" || value == "nearest") config.scaling_filter = ScalingFilter::Bilinear, valid = true;
             else valid = Choice(value, config.scaling_filter, ScalingFilters);
+        } else if (key == "upscale_quality") {
+            valid = Choice(value, config.upscale_quality, UpscaleQualities);
+        } else if (key == "sharpness") {
+            unsigned parsed{};
+            const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+            if ((valid = error == std::errc{} && end == value.data() + value.size() && parsed <= 100)) config.sharpness = parsed;
+        } else if (key == "frame_generation") {
+            valid = Choice(value, config.frame_generation, FrameGenerations);
+        } else if (key == "intel_xell") {
+            valid = Boolean(value, config.intel_xell);
+        } else if (key == "memory_mode") {
+            valid = Choice(value, config.memory_mode, MemoryModes);
         } else if (key == "sharpening" || key == "rcas_attenuation" || key == "language") {
             valid = true; // options of the removed launcher, still present in older config files
         } else if (key == "shader_recompilation") {
@@ -210,10 +251,12 @@ void SaveMenuConfig(const std::filesystem::path& path, const Config& config) {
         std::ranges::find(AnisotropyLevels, config.anisotropy) == AnisotropyLevels.end() ||
         std::ranges::find(MsaaLevels, config.msaa) == MsaaLevels.end() ||
         unsigned(config.display_mode) >= DisplayModes.size() || unsigned(config.vsync) >= VSyncModes.size() ||
-        unsigned(config.scaling_filter) >= ScalingFilters.size() || unsigned(config.anti_aliasing) >= AntiAliasingModes.size() ||
+        unsigned(config.scaling_filter) >= ScalingFilters.size() || unsigned(config.upscale_quality) >= UpscaleQualities.size() ||
+        unsigned(config.frame_generation) >= FrameGenerations.size() || unsigned(config.memory_mode) >= MemoryModes.size() ||
+        unsigned(config.anti_aliasing) >= AntiAliasingModes.size() ||
         unsigned(config.shader_recompilation) >= ShaderModes.size() ||
         unsigned(config.shader_mechanism) >= ShaderMechanisms.size() ||
-        config.vibration > 100)
+        config.sharpness > 100 || config.vibration > 100)
         throw std::runtime_error("Invalid menu configuration");
     const auto flag = [](bool value) { return value ? "true" : "false"; };
     std::vector<std::pair<std::string_view, std::string>> values{
@@ -222,6 +265,9 @@ void SaveMenuConfig(const std::filesystem::path& path, const Config& config) {
         {"vsync", std::string(VSyncModes[size_t(config.vsync)])},
         {"nvidia_reflex", flag(config.nvidia_reflex)}, {"msaa", std::to_string(config.msaa)}, {"anisotropy", std::to_string(config.anisotropy)},
         {"anti_aliasing", std::string(AntiAliasingModes[size_t(config.anti_aliasing)])}, {"scaling_filter", std::string(ScalingFilters[size_t(config.scaling_filter)])},
+        {"upscale_quality", std::string(UpscaleQualities[size_t(config.upscale_quality)])}, {"sharpness", std::to_string(config.sharpness)},
+        {"frame_generation", std::string(FrameGenerations[size_t(config.frame_generation)])}, {"intel_xell", flag(config.intel_xell)},
+        {"memory_mode", std::string(MemoryModes[size_t(config.memory_mode)])},
         {"skip_intro", flag(config.skip_intro)},
         {"skip_videos", flag(config.skip_videos)}, {"cinematics_4k", flag(config.cinematics_4k)},
         {"shader_recompilation", std::string(ShaderModes[size_t(config.shader_recompilation)])},

@@ -43,22 +43,34 @@ u32 Renderer::Impl::DeviceType(u32 bits, VkDeviceSize size) {
 
 // Frames a texture may go unused before an early eviction (0: no memory pressure): 4 after an allocation failed, 16 while
 // every watched heap (budget_heaps) is within an eighth of its budget (DeviceType's margin; looked up every 16 frames).
+// On compact / 8 GB hosts, also monitor free physical system RAM every 16 frames to avoid swap thrashing.
 u32 Renderer::Impl::PressureAge() {
     u32 age = alloc_pressure.exchange(false, std::memory_order_relaxed) ? 4 : 0;
-    if (budget_heaps && frame % 16 == 0) {
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
-        vkGetPhysicalDeviceMemoryProperties2(pd, &query);
-        bool pressed = true;
-        for (u32 h = 0; h < mem.memoryHeapCount; ++h)
-            if (budget_heaps >> h & 1 && budget.heapUsage[h] + mem.memoryHeaps[h].size / 8 <= budget.heapBudget[h]) pressed = false;
+    if (frame % 16 == 0) {
+        bool pressed = false;
+        if (budget_heaps) {
+            VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+            VkPhysicalDeviceMemoryProperties2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &budget};
+            vkGetPhysicalDeviceMemoryProperties2(pd, &query);
+            pressed = true;
+            for (u32 h = 0; h < mem.memoryHeapCount; ++h)
+                if (budget_heaps >> h & 1 && budget.heapUsage[h] + mem.memoryHeaps[h].size / 8 <= budget.heapBudget[h]) pressed = false;
+        }
+#ifdef _WIN32
+        if (!pressed && compact_memory) {
+            if (MEMORYSTATUSEX ms{sizeof(ms)}; GlobalMemoryStatusEx(&ms)) {
+                // Trigger early texture eviction when system physical headroom drops under 1 GiB.
+                if (ms.ullAvailPhys <= (1024ull << 20)) pressed = true;
+            }
+        }
+#endif
         // On entering pressure, the empty blocks FreeImage kept as reserve go back too.
         if (!budget_pressure.exchange(pressed, std::memory_order_relaxed) && pressed) ReclaimEmptyImageBlocks();
     }
-    if (!age && budget_pressure && frame % 16 == 0) age = 16;
+    if (!age && budget_pressure && frame % 16 == 0) age = compact_memory ? 8u : 16u;
     static bool logged = false;  // the Submit thread's alone
     if (age && !logged)
-        logged = true, Gow3::Log(std::format("Renderer: memory pressure ({}): textures unused for {} frames are evicted early", age == 4 ? "an allocation failed" : "heap budget", age));
+        logged = true, Gow3::Log(std::format("Renderer: memory pressure ({}): textures unused for {} frames are evicted early", age == 4 ? "an allocation failed" : "heap/system budget", age));
     return age;
 }
 
@@ -635,7 +647,7 @@ void Renderer::Impl::NoteFrameBuffers() {
 }
 
 void Renderer::Impl::TrimFrameBuffers() {
-    const u32 limit = alloc_pressure.load(std::memory_order_relaxed) ? 0u : budget_pressure ? 4u : 32u;
+    const u32 limit = alloc_pressure.load(std::memory_order_relaxed) ? 0u : budget_pressure ? 2u : (compact_memory ? 8u : 32u);
     if ((frame_temp.size() > 1 || (frame_temp.size() == 1 && frame_temp[0].size > temp_chunk_size)) && temp_quiet >= limit) {
         const size_t keep = !frame_temp.empty() && frame_temp[0].size <= temp_chunk_size ? 1 : 0;
         while (frame_temp.size() > keep) FreeBuffer(frame_temp.back()), frame_temp.pop_back();

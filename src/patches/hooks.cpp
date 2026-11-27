@@ -958,7 +958,8 @@ u32 main_labels_at{}, main_clips_at{}, main_initial_target{}, options_label_at{}
 bool continue_available{};
 UI::GameLanguage menu_language{};
 
-enum Option : u32 { Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, Msaa, Filtering, PostEffects, Scaler,
+enum Option : u32 { Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, MemoryModeOpt,
+                    Msaa, Filtering, PostEffects, Scaler, UpscaleQualityOpt, SharpnessOpt, FrameGenOpt, IntelXellOpt,
                     SkipIntro, SkipVideos, Cinematics4K, Mechanism, Recompilation, LazyAot, OptionCount, Empty = OptionCount };
 struct Setting {
     std::string_view label;
@@ -968,20 +969,25 @@ struct Setting {
 };
 constexpr std::string_view resolutions[]{"480p", "720p", "1080p", "1440p", "1800p", "4K"}, frame_rates[]{"30 FPS", "40 FPS", "60 FPS", "120 FPS", "240 FPS", "480 FPS"},
     display_modes[]{"Windowed", "Borderless", "Exclusive"}, vsync_modes[]{"FIFO", "Mailbox", "Off"}, on_off[]{"Off", "On"},
+    memory_modes[]{"Auto", "8 GB Low RAM", "Standard"},
     msaa[]{"Off", "2x", "4x"}, filtering[]{"Trilinear", "4x", "8x", "16x"}, anti_aliasing[]{"Off", "CMAA2"},
-    scalers[]{"Bilinear / Bilinear", "FSR 1 / Lanczos 2"},
+    scalers[]{"Bilinear / Bilinear", "FSR 1 / Lanczos 2", "TAA (Native)", "AMD FSR 3.1", "AMD FSR 4 (INT8)", "Intel XeSS-SR"},
+    qualities[]{"Native AA", "Quality", "Balanced", "Performance"},
+    sharpness_levels[]{"0%", "25%", "50%", "75%", "100%"},
+    frame_gens[]{"Off", "FSR 3.1 FG (2x)", "XeSS MFG 2x", "XeSS MFG 3x", "XeSS MFG 4x"},
     compilation[]{"Sync", "Async"}, mechanisms[]{"JIT", "AOT"};
 Setting settings[OptionCount]{
     {"Resolution", resolutions, 2, 201}, {"Frame Rate", frame_rates, 2, 206}, {"Display Mode", display_modes, 1, 237},
-    {"VRR", on_off, 0, 80}, {"VSync", vsync_modes, 0, 106}, {"NVIDIA Reflex", on_off, 0, 260},
+    {"VRR", on_off, 0, 80}, {"VSync", vsync_modes, 0, 106}, {"NVIDIA Reflex", on_off, 0, 260}, {"Memory Mode", memory_modes, 0, 250},
     {"MSAA", msaa, 1, 106}, {"Texture Filtering", filtering, 0, 319}, {"Post Effects", anti_aliasing, 0, 235},
-    {"Scaler", scalers, 0, 116},
+    {"Scaler", scalers, 0, 116}, {"Upscale Quality", qualities, 0, 285}, {"Sharpness", sharpness_levels, 3, 190},
+    {"Frame Generation", frame_gens, 0, 320}, {"Intel XeLL", on_off, 1, 195},
     {"Skip Opening Logos", on_off, 0, 350}, {"Skip Videos with X", on_off, 0, 330}, {"4K Cinematics", on_off, 0, 260},
     {"Shader Mechanism", mechanisms, 0, 338}, {"Shader Recompilation", compilation, 0, 400}, {"Lazy AOT", on_off, 0, 175}
 };
 constexpr Option pages[][kRows - 1]{
-    {Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, Empty, Empty, Empty},
-    {Msaa, Filtering, PostEffects, Scaler, Empty, Empty, Empty, Empty, Empty},
+    {Resolution, Fps, DisplayModeOption, Vrr, Vsync, Reflex, MemoryModeOpt, Empty, Empty},
+    {Msaa, Filtering, PostEffects, Scaler, UpscaleQualityOpt, SharpnessOpt, FrameGenOpt, IntelXellOpt, Empty},
     {SkipIntro, SkipVideos, Mechanism, Recompilation, LazyAot, Empty, Empty, Empty, Empty}
 };
 constexpr std::string_view page_names[]{"Display", "Graphics", "Other"};
@@ -994,9 +1000,16 @@ Config initial_config;
 bool Selectable(u32 row) {
     if (row == kRows - 1) return true;
     const Option option = pages[page][row];
+    const bool temporal = IsTemporalScaler(ScalingFilter(settings[Scaler].index));
+    const bool fg_active = FrameGeneration(settings[FrameGenOpt].index) != FrameGeneration::Off;
+    const bool fg_xess = IsXessMfg(FrameGeneration(settings[FrameGenOpt].index));
     return option != Empty && (option != LazyAot || settings[Mechanism].index == u32(ShaderMechanism::Aot)) &&
            (option != Vrr || settings[DisplayModeOption].index != u32(Gow3::DisplayMode::Windowed)) &&
-           (option != Reflex || Vulkan::Get().reflex);
+           (option != Reflex || Vulkan::Get().reflex) &&
+           (option != Msaa || (!temporal && !fg_active)) &&
+           (option != UpscaleQualityOpt || temporal) &&
+           (option != SharpnessOpt || temporal) &&
+           (option != IntelXellOpt || fg_xess);
 }
 float ValueWidth(std::string_view value) {
     constexpr std::pair<std::string_view, float> widths[]{
@@ -1004,7 +1017,12 @@ float ValueWidth(std::string_view value) {
         {"30 FPS", 120}, {"40 FPS", 121}, {"60 FPS", 120}, {"120 FPS", 133}, {"240 FPS", 141}, {"480 FPS", 142},  // digits + an estimated 77 for " FPS"
         {"Windowed", 196}, {"Borderless", 209}, {"Exclusive", 180}, {"FIFO", 84}, {"Mailbox", 153},
         {"Off", 67}, {"On", 57}, {"2x", 42}, {"4x", 43}, {"8x", 43}, {"16x", 57},
+        {"Auto", 92}, {"8 GB Low RAM", 250}, {"Standard", 170},
         {"Trilinear", 178}, {"CMAA2", 129}, {"Bilinear / Bilinear", 344}, {"FSR 1 / Lanczos 2", 305},
+        {"TAA (Native)", 230}, {"AMD FSR 3.1", 230}, {"AMD FSR 4 (INT8)", 295}, {"Intel XeSS-SR", 245},
+        {"Native AA", 185}, {"Quality", 135}, {"Balanced", 170}, {"Performance", 235},
+        {"0%", 55}, {"25%", 75}, {"50%", 75}, {"75%", 75}, {"100%", 92},
+        {"FSR 3.1 FG (2x)", 280}, {"XeSS MFG 2x", 240}, {"XeSS MFG 3x", 240}, {"XeSS MFG 4x", 240},
         {"Sync", 92}, {"Async", 114}, {"JIT", 50}, {"AOT", 77},
     };
     const auto it = std::ranges::find(widths, value, &std::pair<std::string_view, float>::first);
@@ -1042,7 +1060,12 @@ void WriteRow(u32 row) {
         const Setting& setting = settings[option];
         const std::string_view label = UI::Tr(setting.label.data());
         if (!Selectable(row)) {
-            const char* reason = option == Reflex ? "Unavailable" : option == Vrr ? "Full Screen only" : "AOT only";
+            const char* reason = option == Reflex ? "Unavailable"
+                               : option == Vrr ? "Full Screen only"
+                               : option == Msaa ? "Off for Temporal"
+                               : option == IntelXellOpt ? "XeSS MFG only"
+                               : (option == UpscaleQualityOpt || option == SharpnessOpt) ? "Temporal only"
+                               : "AOT only";
             text = std::format("{} ({})", label, UI::Tr(reason));
         }
         else {
@@ -1065,10 +1088,15 @@ Config SelectedConfig() {
     config.vrr = settings[Vrr].index;
     config.vsync = VSync(settings[Vsync].index);
     config.nvidia_reflex = settings[Reflex].index;
+    config.memory_mode = MemoryMode(settings[MemoryModeOpt].index);
     config.msaa = MsaaLevels[settings[Msaa].index];
     config.anisotropy = AnisotropyLevels[settings[Filtering].index];
     config.anti_aliasing = AntiAliasing(settings[PostEffects].index);
     config.scaling_filter = ScalingFilter(settings[Scaler].index);
+    config.upscale_quality = UpscaleQuality(settings[UpscaleQualityOpt].index);
+    config.sharpness = settings[SharpnessOpt].index * 25u;
+    config.frame_generation = FrameGeneration(settings[FrameGenOpt].index);
+    config.intel_xell = settings[IntelXellOpt].index != 0;
     config.skip_intro = settings[SkipIntro].index;
     config.skip_videos = settings[SkipVideos].index;
     config.cinematics_4k = settings[Cinematics4K].index;
@@ -1086,10 +1114,15 @@ void Configure(const Config& config) {
     settings[Vrr].index = config.vrr;
     settings[Vsync].index = u32(config.vsync);
     settings[Reflex].index = config.nvidia_reflex;
+    settings[MemoryModeOpt].index = u32(config.memory_mode);
     settings[Msaa].index = u32(std::ranges::find(MsaaLevels, config.msaa) - MsaaLevels.begin());
     settings[Filtering].index = u32(std::ranges::find(AnisotropyLevels, config.anisotropy) - AnisotropyLevels.begin());
     settings[PostEffects].index = u32(config.anti_aliasing);
     settings[Scaler].index = u32(config.scaling_filter);
+    settings[UpscaleQualityOpt].index = u32(config.upscale_quality);
+    settings[SharpnessOpt].index = std::min(4u, (config.sharpness + 12u) / 25u);
+    settings[FrameGenOpt].index = u32(config.frame_generation);
+    settings[IntelXellOpt].index = config.intel_xell ? 1u : 0u;
     settings[SkipIntro].index = config.skip_intro;
     settings[SkipVideos].index = config.skip_videos;
     settings[Cinematics4K].index = config.cinematics_4k;

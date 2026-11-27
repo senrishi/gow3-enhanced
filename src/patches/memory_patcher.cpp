@@ -92,8 +92,8 @@ void ApplyGamePatches(Core::Module& eboot, const Config& config) {
     // Resolution patches (kvicken + cuesta4): output size, the fixed 1920x1080 pool render target and its users, and
     // the half-resolution luminance buffers; all of them below 1080p too, since effects sample them with the scene's
     // texel size. Every option includes the Texture Corruption Fix: Video Arena 1.25 GiB -> `arena`.
-    const auto& resolution = Resolutions[config.resolution];
-    if (config.resolution != NativeResolution) {
+    const auto render = EffectiveRenderResolution(config);
+    if (render.width != 1920 || render.height != 1080) {
         struct Site { u64 rva; u32 size; bool height, half; };
         static constexpr Site sites[]{
             {0x1f0c5b, 4, false}, {0x1f0c63, 4, true}, {0x1f0c6c, 2, false}, {0x1f0c73, 2, true},
@@ -103,11 +103,12 @@ void ApplyGamePatches(Core::Module& eboot, const Config& config) {
         };
         for (const auto& site : sites) {
             const u32 divisor = site.half ? 2 : 1;
-            value(site.rva, (site.height ? 1080 : 1920) / divisor, u32(site.height ? resolution.height : resolution.width) / divisor, site.size);
+            value(site.rva, (site.height ? 1080 : 1920) / divisor, u32(site.height ? render.height : render.width) / divisor, site.size);
         }
     }
-    value(0x3cd918, 0x50000000, resolution.arena << 24);
-    if (config.msaa != 2) value(0x3cdcd0, 1, std::countr_zero(config.msaa));
+    value(0x3cd918, 0x50000000, render.arena << 24);
+    const unsigned msaa = EffectiveMsaa(config);
+    if (msaa != 2) value(0x3cdcd0, 1, std::countr_zero(msaa));
     if (config.fps != 60) { // Keep swing normalization at the original 59.94 Hz for every other rate.
         patches.push_back({0x08ff0a, {0x48, 0x8d, 0x05, 0x6f, 0xdd, 0x33, 0x00}, {0x48, 0x8d, 0x05, 0xf3, 0xdd, 0x2c, 0x00}});
         // The timing helper alone reads these constants. Preserve its original maximum delta, 4/59.94 s.
@@ -154,6 +155,7 @@ void ApplyGamePatches(Core::Module& eboot, const Config& config) {
         value(0x1f2c07, 0x980000, 0x900000);
     }
     MemoryPatcher(eboot).Apply(patches);
-    if (DebugEnabled()) Log(std::format("Applied {} game patch sites: {} at {:.2f} fps; 64 manual saves", patches.size(), resolution.name, GameFrameRate(config.fps)));
+    if (DebugEnabled()) Log(std::format("Applied {} game patch sites: {} ({}x{}) at {:.2f} fps; 64 manual saves", patches.size(),
+                                        Resolutions[config.resolution].name, render.width, render.height, GameFrameRate(config.fps)));
 }
 }

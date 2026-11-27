@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 #include <vulkan/vulkan.h>
+#include <array>
 #include <cstdint>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <vector>
+#include "main/config.h"
 #include "orbis/common/types.h"
 struct SDL_Window;
 
@@ -35,7 +37,14 @@ struct DynamicCaps {
     bool color_write_mask = false;
     bool depth_bounds = false;                       // VkPhysicalDeviceFeatures::depthBounds
     bool storage_image_read_without_format = false;  // VkPhysicalDeviceFeatures::shaderStorageImageReadWithoutFormat
+    bool shader_float16 = false;
+    bool shader_int8_dot4 = false;
+    bool subgroup_size_control = false;
 };
+
+void ConfigureMemoryMode(Gow3::MemoryMode mode);
+Gow3::MemoryMode ConfiguredMemoryMode();
+bool UseCompactMemory();
 
 // Always-active runtime override from GOW3_SHADER_PATH (independent of GOW3_DEBUG).
 // Returns std::nullopt for unset/empty/"auto" or unrecognized values (writes raw value to `invalid` if provided).
@@ -75,9 +84,19 @@ struct Device {
     bool present_wait;
     bool reflex;
     bool full_screen_exclusive;  // VK_EXT_full_screen_exclusive: the presenter decides when the window is exclusive
+    u32 vendor_id;
+    u32 device_id;
+    bool is_intel_arc;
+    bool rebar_enabled;
+    bool fsr4_int8_ready;
+    bool xess_sr_ready;
+    bool win32_interop_ready;
+    bool low_sys_ram;
+    std::array<u8, 8> device_luid{};
+    bool luid_valid;
 };
 // Creates the instance, the window surface and the renderer's Vulkan 1.3 device (Gpu::CreateDevice) with the swapchain.
-void Initialize(SDL_Window* window);
+void Initialize(SDL_Window* window, const Config& config = {});
 const Device& Get();
 std::mutex& QueueMutex();  // every use of the shared queue (renderer and presentation threads)
 void Check(VkResult result, const char* what);

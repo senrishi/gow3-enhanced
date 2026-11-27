@@ -2,8 +2,12 @@
 // The Vulkan instance, window surface and device shared by the renderer and the presenter, and the renderer's own device.
 #include "gpu/device.h"
 #include "gpu/renderer_impl.h"
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #ifndef _WIN32
 #include <dlfcn.h>
 #include <execinfo.h>
@@ -25,6 +29,48 @@ namespace Gow3::Vulkan {
 namespace {
 Device context;
 std::mutex queue_mutex;
+
+#ifdef _WIN32
+void AppendXessInstanceExtensions(std::vector<const char*>& out, std::span<const VkExtensionProperties> available) {
+    HMODULE xess = LoadLibraryExW(L"libxess.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!xess) xess = LoadLibraryW(L"libxess.dll");
+    if (!xess) return;
+    using Fn = int32_t(__cdecl*)(uint32_t*, const char* const**, uint32_t*);
+    if (auto* fn = reinterpret_cast<Fn>(GetProcAddress(xess, "xessVKGetRequiredInstanceExtensions"))) {
+        uint32_t n = 0;
+        const char* const* exts = nullptr;
+        uint32_t min_ver = 0;
+        if (fn(&n, &exts, &min_ver) == 0 && exts) {
+            for (uint32_t i = 0; i < n; ++i) {
+                const bool avail = std::ranges::any_of(available, [&](const auto& e) { return !std::strcmp(e.extensionName, exts[i]); });
+                const bool dup = std::ranges::any_of(out, [&](const char* e) { return !std::strcmp(e, exts[i]); });
+                if (avail && !dup) out.push_back(exts[i]);
+            }
+        }
+    }
+}
+
+bool AppendXessDeviceExtensions(VkInstance instance, VkPhysicalDevice pd, std::vector<const char*>& out,
+                                std::span<const VkExtensionProperties> available) {
+    HMODULE xess = GetModuleHandleW(L"libxess.dll");
+    if (!xess) xess = LoadLibraryExW(L"libxess.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!xess) xess = LoadLibraryW(L"libxess.dll");
+    if (!xess) return false;
+    using Fn = int32_t(__cdecl*)(VkInstance, VkPhysicalDevice, uint32_t*, const char* const**);
+    if (auto* fn = reinterpret_cast<Fn>(GetProcAddress(xess, "xessVKGetRequiredDeviceExtensions"))) {
+        uint32_t n = 0;
+        const char* const* exts = nullptr;
+        if (fn(instance, pd, &n, &exts) == 0 && exts) {
+            for (uint32_t i = 0; i < n; ++i) {
+                const bool avail = std::ranges::any_of(available, [&](const auto& e) { return !std::strcmp(e.extensionName, exts[i]); });
+                const bool dup = std::ranges::any_of(out, [&](const char* e) { return !std::strcmp(e, exts[i]); });
+                if (avail && !dup) out.push_back(exts[i]);
+            }
+        }
+    }
+    return GetProcAddress(xess, "xessVKCreateContext") != nullptr;
+}
+#endif
 } // namespace
 
 void Check(VkResult result, const char* what) {
@@ -34,7 +80,9 @@ void Check(VkResult result, const char* what) {
 const Device& Get() { return context; }
 std::mutex& QueueMutex() { return queue_mutex; }
 
-void Initialize(SDL_Window* window) {
+void Initialize(SDL_Window* window, const Config& config) {
+    Gpu::ConfigureMemoryMode(config.memory_mode);
+    context.low_sys_ram = EffectiveLowRam(config.memory_mode);
     u32 extension_count{};
     const auto* extensions = SDL_Vulkan_GetInstanceExtensions(&extension_count);
     if (!extensions) throw std::runtime_error(std::string("SDL_Vulkan_GetInstanceExtensions: ") + SDL_GetError());
@@ -70,6 +118,7 @@ void Initialize(SDL_Window* window) {
     vkEnumerateInstanceExtensionProperties(nullptr, &count, instance_available.data());
     const bool caps2 = has(instance_available, VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);  // needed by full_screen_exclusive
     if (caps2) instance_extensions.push_back(VK_KHR_GET_SURFACE_CAPABILITIES_2_EXTENSION_NAME);
+    AppendXessInstanceExtensions(instance_extensions, instance_available);
 #endif
     const VkInstanceCreateInfo instance_info{.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
         .enabledLayerCount = validate ? 1u : 0u, .ppEnabledLayerNames = &layer,
@@ -170,20 +219,37 @@ void Initialize(SDL_Window* window) {
 
     bool unified_layouts = false;
     std::vector<const char*> device_extensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    bool has_ext_mem_win32 = false;
+    bool has_ext_sem_win32 = false;
 #ifdef _WIN32
     vkEnumerateDeviceExtensionProperties(context.physical, nullptr, &count, nullptr);
     std::vector<VkExtensionProperties> device_available(count);
     vkEnumerateDeviceExtensionProperties(context.physical, nullptr, &count, device_available.data());
     context.full_screen_exclusive = caps2 && has(device_available, "VK_EXT_full_screen_exclusive");
     if (context.full_screen_exclusive) device_extensions.push_back("VK_EXT_full_screen_exclusive");
+    has_ext_mem_win32 = has(device_available, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+    has_ext_sem_win32 = has(device_available, VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
+    if (has_ext_mem_win32) device_extensions.push_back(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME);
+    if (has_ext_sem_win32) device_extensions.push_back(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
+    if (has(device_available, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME))
+        device_extensions.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    context.xess_sr_ready = AppendXessDeviceExtensions(context.instance, context.physical, device_extensions, device_available);
 #endif
-    VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceIDProperties id_props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES};
+    VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES, &id_props};
     VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
     vkGetPhysicalDeviceProperties2(context.physical, &properties);
+    context.vendor_id = properties.properties.vendorID;
+    context.device_id = properties.properties.deviceID;
+    context.is_intel_arc = context.vendor_id == 0x8086 && properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    context.luid_valid = id_props.deviceLUIDValid != VK_FALSE;
+    if (context.luid_valid) std::memcpy(context.device_luid.data(), id_props.deviceLUID, sizeof(context.device_luid));
     std::string requested;
     Gpu::DynamicCaps caps{};
     const VkResult created = Gpu::CreateDevice(context.physical, context.family, device_extensions, &context.device, &context.present_wait,
                                                &context.reflex, &unified_layouts, &requested, &caps);
+    context.fsr4_int8_ready = caps.shader_int8_dot4 && caps.shader_float16;
+    context.win32_interop_ready = has_ext_mem_win32 && has_ext_sem_win32 && context.luid_valid;
     Log(std::format("Vulkan device: {} ({} {}); extensions:{}", properties.properties.deviceName, driver.driverName, driver.driverInfo, requested));
     {  // VRAM: the largest device-local heap (AMD's 256 MB BAR window is another one over the same VRAM)
         VkPhysicalDeviceMemoryProperties mp;
@@ -191,13 +257,22 @@ void Initialize(SDL_Window* window) {
         VkDeviceSize vram = 0;
         for (u32 i = 0; i < mp.memoryHeapCount; ++i)
             if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) vram = std::max(vram, mp.memoryHeaps[i].size);
+        for (u32 i = 0; i < mp.memoryTypeCount; ++i) {
+            const auto flags = mp.memoryTypes[i].propertyFlags;
+            if ((flags & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) ==
+                (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
+                if (mp.memoryHeaps[mp.memoryTypes[i].heapIndex].size >= (1ull << 30)) context.rebar_enabled = true;
+            }
+        }
         std::string available;
 #ifdef _WIN32
         if (MEMORYSTATUSEX ms{sizeof(ms)}; GlobalMemoryStatusEx(&ms))
             available = std::format(" ({} MB available, commit limit {} MB)", ms.ullAvailPhys >> 20, ms.ullTotalPageFile >> 20);
 #endif
-        Log(std::format("Memory: RAM {} MB{}, VRAM {} MB{}", SDL_GetSystemRAM(), available, vram >> 20,
-                        properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? " (integrated GPU: part of the RAM)" : ""));
+        Log(std::format("Memory: RAM {} MB{}, VRAM {} MB{} | ReBAR {} low_sys_ram {} | FSR4_INT8 {} XeSS_SR {} Win32_Interop {}",
+                        SDL_GetSystemRAM(), available, vram >> 20,
+                        properties.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? " (integrated GPU: part of the RAM)" : "",
+                        context.rebar_enabled, context.low_sys_ram, context.fsr4_int8_ready, context.xess_sr_ready, context.win32_interop_ready));
     }
     Check(created, "Create Vulkan device");
     Log(std::format(
@@ -213,6 +288,14 @@ void Initialize(SDL_Window* window) {
 #endif
 
 namespace Gpu {
+namespace {
+std::atomic<Gow3::MemoryMode> g_memory_mode{Gow3::MemoryMode::Auto};
+} // namespace
+
+void ConfigureMemoryMode(Gow3::MemoryMode mode) { g_memory_mode.store(mode, std::memory_order_relaxed); }
+Gow3::MemoryMode ConfiguredMemoryMode() { return g_memory_mode.load(std::memory_order_relaxed); }
+bool UseCompactMemory() { return Gow3::EffectiveLowRam(ConfiguredMemoryMode()); }
+
 namespace {
 std::vector<VkExtensionProperties> DeviceExtensions(VkPhysicalDevice pd) {
     u32 n = 0;
@@ -276,11 +359,15 @@ bool SupportsGraphicsPipelineLibrary(VkPhysicalDevice pd, std::span<const VkExte
 DynamicCaps QueryDynamicCaps(VkPhysicalDevice pd, std::span<const VkExtensionProperties> available) {
     DynamicCaps c{};
     VkPhysicalDeviceVulkan13Features f13_q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    VkPhysicalDeviceFeatures2 f2_q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f13_q};
+    VkPhysicalDeviceVulkan12Features f12_q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13_q};
+    VkPhysicalDeviceFeatures2 f2_q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12_q};
     vkGetPhysicalDeviceFeatures2(pd, &f2_q);
     c.cache_control = f13_q.pipelineCreationCacheControl != VK_FALSE;
     c.depth_bounds = f2_q.features.depthBounds != VK_FALSE;
     c.storage_image_read_without_format = f2_q.features.shaderStorageImageReadWithoutFormat != VK_FALSE;
+    c.shader_float16 = f12_q.shaderFloat16 != VK_FALSE;
+    c.shader_int8_dot4 = f13_q.shaderIntegerDotProduct != VK_FALSE && f12_q.shaderInt8 != VK_FALSE;
+    c.subgroup_size_control = f13_q.subgroupSizeControl != VK_FALSE;
     c.maintenance5 = SupportsMaintenance5(pd, available);
 
     const bool has_eds3 = HasExtension(available, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
@@ -437,10 +524,18 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT, nullptr, VK_TRUE};
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
 
+    VkPhysicalDeviceVulkan13Features f13_q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceVulkan12Features f12_q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13_q};
+    VkPhysicalDeviceFeatures2 f2_q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12_q};
+    vkGetPhysicalDeviceFeatures2(pd, &f2_q);
+
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     f13.dynamicRendering = f13.synchronization2 = f13.maintenance4 = f13.shaderDemoteToHelperInvocation = VK_TRUE;
     // A slot that falls back to the 1x1 dummy: its out-of-bounds writes are dropped, not stray.
     f13.robustImageAccess = VK_TRUE;
+    if (f13_q.subgroupSizeControl) f13.subgroupSizeControl = VK_TRUE;
+    if (f13_q.computeFullSubgroups) f13.computeFullSubgroups = VK_TRUE;
+    if (f13_q.shaderIntegerDotProduct) f13.shaderIntegerDotProduct = VK_TRUE;
 
     if (dc.path == ShaderPath::Objects) {
         ext.push_back(VK_EXT_SHADER_OBJECT_EXTENSION_NAME);
@@ -478,6 +573,11 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
     f12.descriptorBindingSampledImageUpdateAfterBind = f12.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
     f12.shaderSampledImageArrayNonUniformIndexing = f12.shaderStorageImageArrayNonUniformIndexing = f12.scalarBlockLayout = VK_TRUE;
     f12.shaderInt8 = f12.storageBuffer8BitAccess = f12.samplerFilterMinmax = f12.samplerMirrorClampToEdge = VK_TRUE;  // tiling.comp, S#
+    if (f12_q.shaderFloat16) f12.shaderFloat16 = VK_TRUE;
+    if (f12_q.uniformAndStorageBuffer8BitAccess) f12.uniformAndStorageBuffer8BitAccess = VK_TRUE;
+    if (f12_q.storagePushConstant8) f12.storagePushConstant8 = VK_TRUE;
+    if (f12_q.shaderSubgroupExtendedTypes) f12.shaderSubgroupExtendedTypes = VK_TRUE;
+    if (f12_q.timelineSemaphore) f12.timelineSemaphore = VK_TRUE;
     f12.hostQueryReset = VK_TRUE;  // trace probes
     VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
     f11.storageBuffer16BitAccess = VK_TRUE;
@@ -597,7 +697,8 @@ void Renderer::Impl::LoadDeviceFunctions() {
     const u32 vram_heap = local_type != ~0u ? mem.memoryTypes[local_type].heapIndex : 0;
     if (has_budget) budget_heaps = integrated ? (1u << mem.memoryHeapCount) - 1 : 1u << vram_heap;
     // An 8 GB APU reports ~6.8 GiB of heaps (carve-out + shared); 16 GB ones ~10 GiB.
-    compact_memory = integrated ? total_heap <= (8ull << 30) : mem.memoryHeaps[vram_heap].size <= (4ull << 30);
+    // Also engage compact memory when the host has <= 9 GiB physical RAM (or LowRam mode) even on discrete GPUs.
+    compact_memory = UseCompactMemory() || (integrated ? total_heap <= (8ull << 30) : mem.memoryHeaps[vram_heap].size <= (4ull << 30));
     if (compact_memory) {
         chunk_size = chunk_used = 64ull << 20;
         image_block_size = 64ull << 20;

@@ -2,6 +2,8 @@
 #include "present/presenter.h"
 #include "present/presentation_timing.h"
 #include "present/splash.h"
+#include "present/temporal_upscaler.h"
+#include "present/dx12_mfg_bridge.h"
 #include <SDL3/SDL.h>
 #include <backends/imgui_impl_vulkan.h>
 #include <algorithm>
@@ -85,6 +87,18 @@ VkDescriptorSetLayout cmaa_set;
 VkPipelineLayout cmaa_layout;
 std::array<VkPipeline, 4> cmaa_pipelines;
 ScalingFilter scaling;
+UpscaleQuality upscale_quality;
+float sharpness = 0.75f;
+FrameGeneration frame_generation;
+bool intel_xell = true;
+s64 configured_period_ns{};
+TemporalUpscaler temporal_upscaler;
+Dx12MfgBridge dx12_bridge;
+VkCommandBuffer fg_cmd{};
+VkFence fg_fence{};
+VkSemaphore fg_acquired{};
+std::array<u64, 2> slot_frame_ids{};
+u64 next_upscaler_frame_id = 1;
 AntiAliasing anti_aliasing;
 PFN_vkCmdPushDescriptorSetKHR push_descriptor;
 constexpr u32 easu_spv[]{
@@ -384,7 +398,7 @@ bool Remake(VkResult result) { return result == VK_ERROR_OUT_OF_DATE_KHR; }
 // The flipped display buffer: a view of its image the pass can sample (UNORM sibling of an sRGB format; a BGRA buffer in an
 // RGBA image is read as BGRA, byte for byte) and the area of the swapchain it fills, letterboxed with its aspect kept.
 // False if the renderer has not drawn it.
-bool Show(Frame& frame, VkRect2D& area, VkExtent2D& input, u64 address, bool bgra) {
+bool Show(Frame& frame, VkRect2D& area, VkExtent2D& input, VkExtent2D target_extent, u64 address, bool bgra) {
     Gpu::Surface game{};
     if (!GpuThread::DisplaySurface(address, game)) return false;
     input = {game.w, game.h};
@@ -405,122 +419,242 @@ bool Show(Frame& frame, VkRect2D& area, VkExtent2D& input, u64 address, bool bgr
         frame.game_image = game.image;
         frame.game_format = view_format;
     }
-    const float scale = std::min(float(extent.width) / float(game.w), float(extent.height) / float(game.h));
+    const float scale = std::min(float(target_extent.width) / float(game.w), float(target_extent.height) / float(game.h));
     const int w = std::max(1, int(float(game.w) * scale)), h = std::max(1, int(float(game.h) * scale));
-    area = {{(int(extent.width) - w) / 2, (int(extent.height) - h) / 2}, {u32(w), u32(h)}};
+    area = {{(int(target_extent.width) - w) / 2, (int(target_extent.height) - h) / 2}, {u32(w), u32(h)}};
     return true;
 }
 
 void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame) {
-    if (!swapchain && !CreateSwapchain()) return;
+    const bool use_dx12 = dx12_bridge.Active();
+    if (!use_dx12 && !swapchain && !CreateSwapchain()) return;
 #ifdef _WIN32
-    if (exclusive_lost) return;
+    if (!use_dx12 && exclusive_lost) return;
 #endif
     const u32 slot = frame_index;
     auto& frame = frames[slot];
     frame_index ^= 1;
     const auto t_start = std::chrono::steady_clock::now();  // frame recorder: the fence and acquire waits, then the present
     vkWaitForFences(device, 1, &frame.fence, VK_TRUE, UINT64_MAX);
+    temporal_upscaler.RetireFrame(slot_frame_ids[slot]);
     if (frame.probed) {
         u64 samples{};
         if (vkGetQueryPoolResults(device, probe_queries, slot, 1, sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && samples)
             Splash::NonBlackFrame();
         frame.probed = false;
     }
-    u32 index{};
+
     auto* t = timing.load(std::memory_order_acquire);
-    const bool take_latest = latch && fifo_available && t->DisplaySlowerThanGuest();
-    const auto acquired = t->Acquire(frame.acquired, take_latest ? fifo_available : VK_NULL_HANDLE, &index);
-    if (Remake(acquired)) { CreateSwapchain(); return; }
-    Check(acquired, "Acquire swapchain image");
-    if (take_latest) {
-        // Acquire can return before the image is usable. Wait here so the shared GPU queue stays free.
-        Check(vkWaitForFences(device, 1, &fifo_available, VK_TRUE, UINT64_MAX), "Wait for FIFO image");
-        Check(vkResetFences(device, 1, &fifo_available), "Reset FIFO image fence");
-        std::scoped_lock lock(flip_mutex);
-        if (std::exchange(flipped, false)) {
-            latch = flip_time;
-            address = display;
-            bgra = display_bgra;
-            guest_frame = flipped_frame;
+    u32 index{};
+    VkImageView target_view{};
+    VkImage target_image{};
+    VkExtent2D target_extent = extent;
+    auto t_acquired = std::chrono::steady_clock::now();
+
+    if (!use_dx12) {
+        const bool take_latest = latch && fifo_available && t->DisplaySlowerThanGuest();
+        const auto acquired = t->Acquire(frame.acquired, take_latest ? fifo_available : VK_NULL_HANDLE, &index);
+        if (Remake(acquired)) { CreateSwapchain(); return; }
+        Check(acquired, "Acquire swapchain image");
+        if (take_latest) {
+            // Acquire can return before the image is usable. Wait here so the shared GPU queue stays free.
+            Check(vkWaitForFences(device, 1, &fifo_available, VK_TRUE, UINT64_MAX), "Wait for FIFO image");
+            Check(vkResetFences(device, 1, &fifo_available), "Reset FIFO image fence");
+            std::scoped_lock lock(flip_mutex);
+            if (std::exchange(flipped, false)) {
+                latch = flip_time;
+                address = display;
+                bgra = display_bgra;
+                guest_frame = flipped_frame;
+            }
         }
+        t_acquired = std::chrono::steady_clock::now();
+        target_view = views[index];
+        target_image = images[index];
+        target_extent = extent;
     }
-    const auto t_acquired = std::chrono::steady_clock::now();
+
     vkResetFences(device, 1, &frame.fence);
     vkResetCommandBuffer(frame.cmd, 0);
     const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                          .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     vkBeginCommandBuffer(frame.cmd, &begin);
+
+    if (use_dx12) target_extent = dx12_bridge.Extent();
     VkRect2D area{};
     VkExtent2D input{};
-    const bool shown = Show(frame, area, input, address, bgra);
-    const bool probe = shown && probe_pipeline && Splash::NeedsFrameProbe();
+    const bool shown = Show(frame, area, input, target_extent, address, bgra);
+
+    if (use_dx12) {
+        if (!dx12_bridge.BeginFrame(frame.cmd, input.width, input.height, target_view, target_image, target_extent)) {
+            vkEndCommandBuffer(frame.cmd);
+            const VkSubmitInfo empty_si{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &frame.cmd};
+            {
+                std::scoped_lock lock(Vulkan::QueueMutex());
+                vkQueueSubmit(queue, 1, &empty_si, frame.fence);
+            }
+            if (!dx12_bridge.Active()) {
+                CreateSwapchain();
+            }
+            return;
+        }
+        area = {{(int(target_extent.width) - int(area.extent.width)) / 2, (int(target_extent.height) - int(area.extent.height)) / 2},
+                area.extent};
+    }
+
+    const bool probe = !use_dx12 && shown && probe_pipeline && Splash::NeedsFrameProbe();
     if (probe) vkCmdResetQueryPool(frame.cmd, probe_queries, slot, 1);
-    // One barrier: the swapchain image (acquired at the color output stage) to a render target, the renderer's earlier
-    // writes to the display buffer (same queue) visible to the pass's texture reads, and the previous use of this frame's
-    // CMAA2 state (storage) ordered before this one.
+
     constexpr VkPipelineStageFlags2 written = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
                                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
     const VkMemoryBarrier2 memory{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = written,
         .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-        .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT};
+        .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        .dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT};
     const VkImageMemoryBarrier2 target{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
         .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
         .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .image = images[index],
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .image = target_image,
         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    const VkDependencyInfo before{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = shown, .pMemoryBarriers = &memory,
-                                  .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &target};
-    vkCmdPipelineBarrier2(frame.cmd, &before);
-    VkImageView source = frame.game;
-    if (shown && frame.linear) source = ApplyCmaa(frame, input);
-    if (shown && scaling == ScalingFilter::Fsr1 && area.extent.width >= input.width && area.extent.height >= input.height &&
-        (area.extent.width > input.width || area.extent.height > input.height)) {
-        source = Upscale(frame, source, input, area.extent);
-    } else if (!frame.scaled.empty()) {
-        for (auto& s : frame.scaled) FreeScaled(s);
-        frame.scaled.clear();
+    const VkDependencyInfo before{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = shown ? 1u : 0u, .pMemoryBarriers = &memory,
+                                  .imageMemoryBarrierCount = use_dx12 ? 0u : 1u, .pImageMemoryBarriers = &target};
+    if (shown || !use_dx12) vkCmdPipelineBarrier2(frame.cmd, &before);
+
+    Gpu::SceneBundle scene{};
+    const bool want_scene_pipeline = shown && (IsTemporalScaler(scaling) || frame_generation != FrameGeneration::Off);
+    const bool has_scene = want_scene_pipeline && GpuThread::CaptureScene(address, scene);
+    const float frame_time_ms = float(configured_period_ns) / 1'000'000.0f;
+
+    TemporalUpscaler::Result up_res{};
+    if (has_scene) {
+        const u64 fid = next_upscaler_frame_id++;
+        slot_frame_ids[slot] = fid;
+        const bool run_fsr_fg = !use_dx12 && frame_generation == FrameGeneration::Fsr3;
+        up_res = temporal_upscaler.Process(frame.cmd, fid, scaling, upscale_quality, sharpness, frame_time_ms,
+                                           run_fsr_fg, area.extent, frame.game, input, scene);
     }
-    // The bars are cleared; a buffer that fills the window overwrites every pixel.
-    const bool covers = shown && area.extent.width == extent.width && area.extent.height == extent.height;
-    const VkRenderingAttachmentInfo color{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = views[index],
-        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = covers ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR,
-        .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue = {.color = {{0, 0, 0, 1}}}};
-    const VkRenderingInfo rendering{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, extent},
-                                    .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &color};
-    vkCmdBeginRendering(frame.cmd, &rendering);
-    if (shown) {
-        const VkViewport viewport{float(area.offset.x), float(area.offset.y), float(area.extent.width), float(area.extent.height), 0.f, 1.f};
-        const VkDescriptorImageInfo image{sampler, source, VK_IMAGE_LAYOUT_GENERAL};
-        const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
-                                         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &image};
-        vkCmdBindPipeline(frame.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-        push_descriptor(frame.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0, 1, &write);
-        const float exponent = output_gamma.load(std::memory_order_relaxed);
-        vkCmdPushConstants(frame.cmd, pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(exponent), &exponent);
-        vkCmdSetViewport(frame.cmd, 0, 1, &viewport);
-        vkCmdSetScissor(frame.cmd, 0, 1, &area);
-        vkCmdDraw(frame.cmd, 3, 1, 0, 0);
-        if (probe) {
-            vkCmdBindPipeline(frame.cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, probe_pipeline);
-            vkCmdBeginQuery(frame.cmd, probe_queries, slot, 0);
-            vkCmdDraw(frame.cmd, 3, 1, 0, 0);
-            vkCmdEndQuery(frame.cmd, probe_queries, slot);
-            frame.probed = true;
+
+    VkImageView source = frame.game;
+    if (up_res.final_view) {
+        source = up_res.final_view;
+    } else {
+        if (shown && frame.linear) source = ApplyCmaa(frame, input);
+        if (shown && scaling == ScalingFilter::Fsr1 && area.extent.width >= input.width && area.extent.height >= input.height &&
+            (area.extent.width > input.width || area.extent.height > input.height)) {
+            source = Upscale(frame, source, input, area.extent);
+        } else if (!frame.scaled.empty()) {
+            for (auto& s : frame.scaled) FreeScaled(s);
+            frame.scaled.clear();
         }
     }
-    {
-        std::scoped_lock lock(Vulkan::QueueMutex());  // dialog font uploads use the queue
-        ImGui::Core::Render(frame.cmd, queue);
+
+    if (use_dx12 && up_res.has_hudless) {
+        dx12_bridge.CopySceneInputs(frame.cmd, up_res.hudless_image, up_res.output_extent, scene);
     }
-    vkCmdEndRendering(frame.cmd);
-    const VkImageMemoryBarrier2 present_barrier{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-        .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, .image = images[index],
-        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-    const VkDependencyInfo after{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &present_barrier};
-    vkCmdPipelineBarrier2(frame.cmd, &after);
+
+    auto record_present_pass = [&](VkCommandBuffer cmd_buf, VkImageView dst_view, VkImage dst_img,
+                                   VkImageView draw_view, bool do_probe, bool transition_present) {
+        const bool covers = shown && area.extent.width == target_extent.width && area.extent.height == target_extent.height;
+        const VkRenderingAttachmentInfo color{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dst_view,
+            .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = covers ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue = {.color = {{0, 0, 0, 1}}}};
+        const VkRenderingInfo rendering{.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, target_extent},
+                                        .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &color};
+        vkCmdBeginRendering(cmd_buf, &rendering);
+        if (shown && draw_view) {
+            const VkViewport viewport{float(area.offset.x), float(area.offset.y), float(area.extent.width), float(area.extent.height), 0.f, 1.f};
+            const VkDescriptorImageInfo image{sampler, draw_view, VK_IMAGE_LAYOUT_GENERAL};
+            const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 0, .descriptorCount = 1,
+                                             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &image};
+            vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            push_descriptor(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0, 1, &write);
+            const float exponent = output_gamma.load(std::memory_order_relaxed);
+            vkCmdPushConstants(cmd_buf, pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(exponent), &exponent);
+            vkCmdSetViewport(cmd_buf, 0, 1, &viewport);
+            vkCmdSetScissor(cmd_buf, 0, 1, &area);
+            vkCmdDraw(cmd_buf, 3, 1, 0, 0);
+            if (do_probe) {
+                vkCmdBindPipeline(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, probe_pipeline);
+                vkCmdBeginQuery(cmd_buf, probe_queries, slot, 0);
+                vkCmdDraw(cmd_buf, 3, 1, 0, 0);
+                vkCmdEndQuery(cmd_buf, probe_queries, slot);
+                frame.probed = true;
+            }
+        }
+        {
+            std::scoped_lock lock(Vulkan::QueueMutex());  // dialog font uploads use the queue
+            ImGui::Core::Render(cmd_buf, queue);
+        }
+        vkCmdEndRendering(cmd_buf);
+        if (transition_present) {
+            const VkImageMemoryBarrier2 present_barrier{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, .image = dst_img,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+            const VkDependencyInfo after{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &present_barrier};
+            vkCmdPipelineBarrier2(cmd_buf, &after);
+        }
+    };
+
+    if (use_dx12) {
+        record_present_pass(frame.cmd, target_view, target_image, source, false, false);
+        dx12_bridge.EndFrameAndPresent(frame.cmd, queue, frame.fence, scene, frame_time_ms, ++present_id);
+        GpuThread::RecordPresent(t_start, t_acquired);
+        return;
+    }
+
+    if (up_res.has_fg_interp && fg_cmd && fg_fence && fg_acquired) {
+        // First submit & present the interpolated frame into swapchain image `index`.
+        record_present_pass(frame.cmd, views[index], images[index], up_res.fg_interp_view, false, true);
+        vkEndCommandBuffer(frame.cmd);
+        const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        const VkSubmitInfo submit_interp{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1,
+            .pWaitSemaphores = &frame.acquired, .pWaitDstStageMask = &wait_stage, .commandBufferCount = 1,
+            .pCommandBuffers = &frame.cmd, .signalSemaphoreCount = 1, .pSignalSemaphores = &rendered[index]};
+        const u64 id_interp = t->ReflexActive() ? 0 : ++present_id;
+        const VkPresentIdKHR identity_interp{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &id_interp};
+        const VkPresentInfoKHR present_interp{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            .pNext = (Vulkan::Get().present_wait && id_interp) ? &identity_interp : nullptr, .waitSemaphoreCount = 1,
+            .pWaitSemaphores = &rendered[index], .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &index};
+        const VkResult pres_i = t->SubmitAndPresent(queue, submit_interp, frame.fence, present_interp, id_interp, 0, Vulkan::QueueMutex());
+        if (Remake(pres_i)) { CreateSwapchain(); return; }
+
+        // Next acquire, record, submit & present the real frame into a second swapchain image.
+        vkWaitForFences(device, 1, &fg_fence, VK_TRUE, UINT64_MAX);
+        u32 index2{};
+        const VkResult acq2 = t->Acquire(fg_acquired, VK_NULL_HANDLE, &index2);
+        if (Remake(acq2)) { CreateSwapchain(); return; }
+        Check(acq2, "Acquire swapchain image (FG real)");
+        vkResetFences(device, 1, &fg_fence);
+        vkResetCommandBuffer(fg_cmd, 0);
+        vkBeginCommandBuffer(fg_cmd, &begin);
+        const VkImageMemoryBarrier2 t2{.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+            .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .image = images[index2],
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        const VkDependencyInfo dep2{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &t2};
+        vkCmdPipelineBarrier2(fg_cmd, &dep2);
+        record_present_pass(fg_cmd, views[index2], images[index2], source, probe, true);
+        vkEndCommandBuffer(fg_cmd);
+
+        const VkSubmitInfo submit_real{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1,
+            .pWaitSemaphores = &fg_acquired, .pWaitDstStageMask = &wait_stage, .commandBufferCount = 1,
+            .pCommandBuffers = &fg_cmd, .signalSemaphoreCount = 1, .pSignalSemaphores = &rendered[index2]};
+        const u64 id2 = t->ReflexActive() ? (guest_frame > present_id ? guest_frame : 0) : present_id + 1;
+        if (id2) present_id = id2;
+        const VkPresentIdKHR identity2{.sType = VK_STRUCTURE_TYPE_PRESENT_ID_KHR, .swapchainCount = 1, .pPresentIds = &id2};
+        const VkPresentInfoKHR present2{.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
+            .pNext = (Vulkan::Get().present_wait && id2) ? &identity2 : nullptr, .waitSemaphoreCount = 1,
+            .pWaitSemaphores = &rendered[index2], .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &index2};
+        const VkResult pres_r = t->SubmitAndPresent(queue, submit_real, fg_fence, present2, id2, latch, Vulkan::QueueMutex());
+        GpuThread::RecordPresent(t_start, t_acquired);
+        if (pres_r == VK_SUBOPTIMAL_KHR || Remake(pres_r)) CreateSwapchain();
+        else Check(pres_r, "Present (FG real)");
+        return;
+    }
+
+    record_present_pass(frame.cmd, target_view, target_image, source, probe, true);
     vkEndCommandBuffer(frame.cmd);
     const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     const VkSubmitInfo submit{.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1,
@@ -749,14 +883,28 @@ void Flipped(u64 address, bool bgra, u64 frame_id) {
 
 void SetGamma(float value) { output_gamma.store(value, std::memory_order_relaxed); }
 
-void BeforeInput() { if (auto* t = timing.load(std::memory_order_acquire)) t->BeginInput(); }
-u64 EndSimulation() { if (auto* t = timing.load(std::memory_order_acquire)) return t->EndSimulation(); return 0; }
+void BeforeInput() {
+    if (auto* t = timing.load(std::memory_order_acquire)) t->BeginInput();
+    if (intel_xell && dx12_bridge.Active()) {
+        const u32 fid = u32(present_id + 1u);
+        dx12_bridge.LatencySleep(fid);
+        dx12_bridge.Marker(fid, 0 /* XELL_SIMULATION_START */);
+        dx12_bridge.Marker(fid, 6 /* XELL_INPUT_SAMPLE */);
+    }
+}
+u64 EndSimulation() {
+    if (intel_xell && dx12_bridge.Active()) dx12_bridge.Marker(u32(present_id + 1u), 1 /* XELL_SIMULATION_END */);
+    if (auto* t = timing.load(std::memory_order_acquire)) return t->EndSimulation();
+    return 0;
+}
 void BeginRender(u64 id) {
     render_frame = id;
+    if (intel_xell && dx12_bridge.Active()) dx12_bridge.Marker(u32(present_id + 1u), 2 /* XELL_RENDERSUBMIT_START */);
     if (auto* t = timing.load(std::memory_order_acquire)) t->Marker(id, VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
 }
 void EndRender(u64 id) {
     rendered_frame.store(id, std::memory_order_release);
+    if (intel_xell && dx12_bridge.Active()) dx12_bridge.Marker(u32(present_id + 1u), 3 /* XELL_RENDERSUBMIT_END */);
     if (auto* t = timing.load(std::memory_order_acquire)) t->Marker(id, VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
 }
 u64 FrameForFlip() { return render_frame ? render_frame : rendered_frame.load(std::memory_order_acquire); }
@@ -764,41 +912,58 @@ u64 FrameForFlip() { return render_frame ? render_frame : rendered_frame.load(st
 void Initialize(SDL_Window* sdl_window, const Config& config) {
     window = sdl_window;
     scaling = config.scaling_filter;
-    anti_aliasing = config.anti_aliasing;
+    upscale_quality = config.upscale_quality;
+    sharpness = std::clamp(float(config.sharpness) / 100.0f, 0.0f, 1.0f);
+    frame_generation = config.frame_generation;
+    intel_xell = config.intel_xell;
+    configured_period_ns = FramePeriodNs(config.fps);
+    GpuThread::ConfigureTemporal(IsTemporalScaler(scaling), NeedsSceneCapture(config));
     const auto& vk = Vulkan::Get();
     device = vk.device;
     queue = vk.queue;
     reflex_requested = config.nvidia_reflex;
     if (reflex_requested && !vk.reflex) Log("NVIDIA Reflex unavailable; using normal presentation pacing");
-    timing.store(new PresentationTiming(device, window, FramePeriodNs(config.fps), vk.present_wait, vk.reflex && reflex_requested), std::memory_order_release);
-    u32 format_count{};
-    vkGetPhysicalDeviceSurfaceFormatsKHR(vk.physical, vk.surface, &format_count, nullptr);
-    std::vector<VkSurfaceFormatKHR> formats(format_count);
-    vkGetPhysicalDeviceSurfaceFormatsKHR(vk.physical, vk.surface, &format_count, formats.data());
-    if (formats.empty()) throw std::runtime_error("The window surface has no formats");
-    const auto preferred = std::ranges::find_if(formats, [](const auto& f) { return f.format == VK_FORMAT_B8G8R8A8_UNORM; });
-    format = preferred != formats.end() ? *preferred : formats[0];
-    const VkPresentModeKHR wanted = config.vsync == VSync::Mailbox ? VK_PRESENT_MODE_MAILBOX_KHR
-                                  : config.vsync == VSync::Off ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
-    u32 mode_count{};
-    vkGetPhysicalDeviceSurfacePresentModesKHR(vk.physical, vk.surface, &mode_count, nullptr);
-    std::vector<VkPresentModeKHR> modes(mode_count);
-    vkGetPhysicalDeviceSurfacePresentModesKHR(vk.physical, vk.surface, &mode_count, modes.data());
-    if (std::ranges::find(modes, wanted) != modes.end()) present_mode = wanted;
-#ifdef _WIN32
-    // Mailbox presents composed: exclusive full screen with it was refused (-3), which left the screen black.
-    const bool full_screen = vk.full_screen_exclusive && config.display_mode != DisplayMode::Windowed;
-    exclusive_mode = full_screen && present_mode != VK_PRESENT_MODE_MAILBOX_KHR;
-    if (exclusive_mode) {
-        acquire_exclusive = reinterpret_cast<PFN_vkAcquireFullScreenExclusiveModeEXT>(vkGetDeviceProcAddr(device, "vkAcquireFullScreenExclusiveModeEXT"));
-        release_exclusive = reinterpret_cast<PFN_vkReleaseFullScreenExclusiveModeEXT>(vkGetDeviceProcAddr(device, "vkReleaseFullScreenExclusiveModeEXT"));
-        exclusive_mode = acquire_exclusive && release_exclusive;
+    timing.store(new PresentationTiming(device, window, configured_period_ns, vk.present_wait, vk.reflex && reflex_requested), std::memory_order_release);
+
+    const bool dx12_ok = IsXessMfg(frame_generation) &&
+        dx12_bridge.Initialize(window, vk.instance, vk.physical, device, queue, vk.family, config);
+    if (IsXessMfg(frame_generation) && !dx12_ok) {
+        Log("XeSS-FG (XMX MFG) unavailable; falling back to native Vulkan presentation");
+        frame_generation = FrameGeneration::Off;
     }
-    if (full_screen && present_mode == VK_PRESENT_MODE_MAILBOX_KHR) Log("Presentation: Mailbox presents composed, without exclusive full screen");
+
+    if (dx12_ok) {
+        format = {dx12_bridge.BackbufferFormat(), VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
+    } else {
+        u32 format_count{};
+        vkGetPhysicalDeviceSurfaceFormatsKHR(vk.physical, vk.surface, &format_count, nullptr);
+        std::vector<VkSurfaceFormatKHR> formats(format_count);
+        vkGetPhysicalDeviceSurfaceFormatsKHR(vk.physical, vk.surface, &format_count, formats.data());
+        if (formats.empty()) throw std::runtime_error("The window surface has no formats");
+        const auto preferred = std::ranges::find_if(formats, [](const auto& f) { return f.format == VK_FORMAT_B8G8R8A8_UNORM; });
+        format = preferred != formats.end() ? *preferred : formats[0];
+        const VkPresentModeKHR wanted = config.vsync == VSync::Mailbox ? VK_PRESENT_MODE_MAILBOX_KHR
+                                      : config.vsync == VSync::Off ? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_FIFO_KHR;
+        u32 mode_count{};
+        vkGetPhysicalDeviceSurfacePresentModesKHR(vk.physical, vk.surface, &mode_count, nullptr);
+        std::vector<VkPresentModeKHR> modes(mode_count);
+        vkGetPhysicalDeviceSurfacePresentModesKHR(vk.physical, vk.surface, &mode_count, modes.data());
+        if (std::ranges::find(modes, wanted) != modes.end()) present_mode = wanted;
+#ifdef _WIN32
+        // Mailbox presents composed: exclusive full screen with it was refused (-3), which left the screen black.
+        const bool full_screen = vk.full_screen_exclusive && config.display_mode != DisplayMode::Windowed;
+        exclusive_mode = full_screen && present_mode != VK_PRESENT_MODE_MAILBOX_KHR;
+        if (exclusive_mode) {
+            acquire_exclusive = reinterpret_cast<PFN_vkAcquireFullScreenExclusiveModeEXT>(vkGetDeviceProcAddr(device, "vkAcquireFullScreenExclusiveModeEXT"));
+            release_exclusive = reinterpret_cast<PFN_vkReleaseFullScreenExclusiveModeEXT>(vkGetDeviceProcAddr(device, "vkReleaseFullScreenExclusiveModeEXT"));
+            exclusive_mode = acquire_exclusive && release_exclusive;
+        }
+        if (full_screen && present_mode == VK_PRESENT_MODE_MAILBOX_KHR) Log("Presentation: Mailbox presents composed, without exclusive full screen");
 #endif
-    if (present_mode == VK_PRESENT_MODE_FIFO_KHR) {
-        const VkFenceCreateInfo fence{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        Check(vkCreateFence(device, &fence, nullptr, &fifo_available), "Create FIFO image fence");
+        if (present_mode == VK_PRESENT_MODE_FIFO_KHR) {
+            const VkFenceCreateInfo fence{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            Check(vkCreateFence(device, &fence, nullptr, &fifo_available), "Create FIFO image fence");
+        }
     }
 
     const VkCommandPoolCreateInfo pool_info{.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -812,6 +977,15 @@ void Initialize(SDL_Window* sdl_window, const Config& config) {
         Check(vkCreateFence(device, &fence, nullptr, &frame.fence), "Create fence");
         const VkSemaphoreCreateInfo semaphore{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         Check(vkCreateSemaphore(device, &semaphore, nullptr, &frame.acquired), "Create semaphore");
+    }
+    {
+        const VkCommandBufferAllocateInfo allocate{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+            .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+        Check(vkAllocateCommandBuffers(device, &allocate, &fg_cmd), "Allocate FG command buffer");
+        const VkFenceCreateInfo fence{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, .flags = VK_FENCE_CREATE_SIGNALED_BIT};
+        Check(vkCreateFence(device, &fence, nullptr, &fg_fence), "Create FG fence");
+        const VkSemaphoreCreateInfo semaphore{.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        Check(vkCreateSemaphore(device, &semaphore, nullptr, &fg_acquired), "Create FG semaphore");
     }
 
     ImGui_ImplVulkan_InitInfo info{};
@@ -827,6 +1001,7 @@ void Initialize(SDL_Window* sdl_window, const Config& config) {
     info.CheckVkResultFn = [](VkResult result) { Check(result, "Dialog Vulkan operation"); };
     if (!ImGui_ImplVulkan_Init(&info)) throw std::runtime_error("Initialize dialog renderer");
     CreatePass(config);
+    temporal_upscaler.Initialize(vk.instance, vk.physical, device, push_descriptor, sampler);
     thread = std::jthread(Run);
 }
 } // namespace Gow3::Presenter

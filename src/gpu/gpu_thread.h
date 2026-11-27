@@ -7,6 +7,7 @@
 
 namespace Gpu {
 struct Surface;
+struct SceneBundle;
 }
 
 // The GPU thread: each submit is drawn by the Vulkan renderer (gpu/vk_gpu.cpp) and waited for, then its PM4 is
@@ -15,6 +16,7 @@ struct Surface;
 namespace Gow3::GpuThread {
 // ---- Lifecycle and submission ----
 void Configure(unsigned anisotropy);
+void ConfigureTemporal(bool jitter, bool capture_scene);
 void Start();
 // Command buffers as (address, dword count); processed asynchronously in submission order.
 void Submit(std::span<const u32* const> buffers, std::span<const u32> dwords);
@@ -29,6 +31,7 @@ void SetSpareArenas(u64 half, u64 small);
 // ---- Display ----
 // The image the renderer drew at a display buffer's guest address; callable from any thread.
 bool DisplaySurface(u64 address, Gpu::Surface& out);
+bool CaptureScene(u64 address, Gpu::SceneBundle& out);
 
 // ---- Video frame state ----
 void TraceDecodedVideo(u64 address, u32 width, u32 height, u64 tag);

@@ -133,10 +133,14 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
 #endif
         const auto config = LoadConfig(app / PortDir::Settings / "config.cfg");
         Extras::LoadFromConfig(config);
+        Gpu::ConfigureMemoryMode(config.memory_mode);
         GpuThread::Configure(config.anisotropy);
-        if (DebugEnabled()) Log(std::format("Configuration: {} at {:.2f} fps, skip intro {}, skip videos {}, mode {}",
-                        Resolutions[config.resolution].name, GameFrameRate(config.fps), config.skip_intro, config.skip_videos,
-                        static_cast<int>(config.display_mode)));
+        const auto render = EffectiveRenderResolution(config);
+        const unsigned eff_msaa = EffectiveMsaa(config);
+        if (DebugEnabled()) Log(std::format("Configuration: {} (render {}x{}, msaa {}x) at {:.2f} fps, skip intro {}, skip videos {}, mode {}, scaler {}, fg {}",
+                        Resolutions[config.resolution].name, render.width, render.height, eff_msaa, GameFrameRate(config.fps),
+                        config.skip_intro, config.skip_videos, static_cast<int>(config.display_mode),
+                        static_cast<int>(config.scaling_filter), static_cast<int>(config.frame_generation)));
         // By Common::FS::PathType; data this game does not use stays under the guest home, which nothing creates (its
         // sys_modules and custom_modules are only looked up for user-provided modules).
         const auto home = std::filesystem::path(PortDir::Home);
@@ -148,9 +152,9 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
         for (size_t i = 0; i < paths.size(); ++i) Common::FS::SetUserPath(static_cast<Common::FS::PathType>(i), app / paths[i]);
         EmulatorSettings.SetSysModulesDir(app / home / "sys_modules");
         EmulatorSettings.SetHomeDir(app / home);
-        EmulatorSettings.SetExtraDmemInMBytes(Resolutions[config.resolution].dmem_mb); // Video Arena enlarged by the patches (1:1 over base)
+        EmulatorSettings.SetExtraDmemInMBytes(render.dmem_mb); // Video Arena enlarged by the patches (1:1 over base)
         if (DebugEnabled()) Log(std::format("Video Arena 1:1 DMEM alignment: extra {} MiB allocated (Base 1280 MiB -> Total Arena {} MiB)",
-                        Resolutions[config.resolution].dmem_mb, Resolutions[config.resolution].arena * 16));
+                        render.dmem_mb, render.arena * 16));
         EmulatorSettings.SetVblankFrequency(config.fps); // nominal selection; VideoOut uses FramePeriodNs
         Common::ElfInfo::Instance().Initialize(game);
         if (flags == 0) {
@@ -171,10 +175,10 @@ int Gow3Run(const Gow3PathChar* executable_directory, const Gow3PathChar* game_d
                 (TakeScheduledAotBuild() || config.shader_mechanism == ShaderMechanism::Aot);
             if (config.shader_mechanism == ShaderMechanism::Jit) ResetAotCooldown();
             Gpu::ShaderCache::Instance().Configure(app / PortDir::ShaderCache, aot ? Gpu::CacheKind::Aot : Gpu::CacheKind::Jit);
-            Gpu::Recipes::Instance().Configure(app / PortDir::ShaderCache, std::countr_zero(config.msaa));
+            Gpu::Recipes::Instance().Configure(app / PortDir::ShaderCache, std::countr_zero(eff_msaa));
             Gpu::Aot::game_directory = game;
             Gpu::Aot::lazy = config.lazy_aot;
-            Gpu::Aot::sample_log2 = std::countr_zero(config.msaa);
+            Gpu::Aot::sample_log2 = std::countr_zero(eff_msaa);
             Window::Open(config);
 #ifndef _WIN32
             if (S4::enabled) S4::Install();

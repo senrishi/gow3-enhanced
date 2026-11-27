@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Separates crisp HUD pixels (final_tex != scene_tex) and composites them onto an upscaled output image.
+#version 450
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D final_tex;   // flipped display image (with HUD, render res)
+layout(binding = 1) uniform sampler2D scene_tex;   // HUD-less composite snapshot (render res)
+layout(binding = 2) uniform sampler2D upscale_tex; // upscaled HUD-less scene (output res)
+layout(binding = 3, rgba16f) uniform writeonly image2D out_final;   // upscaled scene + crisp HUD
+layout(binding = 4, rgba16f) uniform writeonly image2D out_hudless; // upscaled scene without HUD
+
+layout(push_constant) uniform Params {
+    float threshold;
+    uint copy_hudless;
+};
+
+void main() {
+    const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    const ivec2 out_size = imageSize(out_final);
+    if (any(greaterThanEqual(pixel, out_size))) {
+        return;
+    }
+    const vec2 uv = (vec2(pixel) + 0.5) / vec2(out_size);
+    const vec4 up = texture(upscale_tex, uv);
+    if (copy_hudless != 0u) {
+        imageStore(out_hudless, pixel, vec4(up.rgb, 1.0));
+    }
+    const vec4 fin = texture(final_tex, uv);
+    const vec4 scn = texture(scene_tex, uv);
+    const vec3 d = abs(fin.rgb - scn.rgb);
+    const float m = max(d.r, max(d.g, d.b));
+    const float hud_w = smoothstep(threshold, threshold * 3.0, m);
+    const vec3 merged = mix(up.rgb, fin.rgb, hud_w);
+    imageStore(out_final, pixel, vec4(merged, 1.0));
+}

@@ -16,6 +16,7 @@ on:
         type: boolean
         default: false
   push:
+    branches: [master, main]
     tags: ['v*']
 
 permissions:
@@ -203,7 +204,9 @@ jobs:
             @('Dear ImGui', 'src/externals/imgui/LICENSE.txt'),
             @('stb', 'src/externals/stb/LICENSE'),
             @('AMD FidelityFX Super Resolution 1', 'src/present/fsr/LICENSE.txt'),
+            @('AMD FidelityFX / UniversalScalers-Vulkan', 'licenses/UniversalScalers-Vulkan-MIT.txt'),
             @('Intel CMAA2, Copyright Intel Corporation', 'licenses/Apache-2.0.txt'),
+            @('Intel XeSS SDK 3.0.2', 'licenses/Intel-XeSS-ISSL.txt'),
             @('shaderc', "$share/shaderc/copyright"),
             @('glslang', "$share/glslang/copyright"),
             @('SPIRV-Tools', "$share/spirv-tools/copyright"),
@@ -233,6 +236,12 @@ jobs:
           $suffix = if ($env:VARIANT -eq 'ivybridge') { '-AVX1' } else { '' }
           if ($env:PACKAGE_SUFFIX -eq '-NoUpdater') { $binaries += '/no-updater' }
           Copy-Item "$binaries/gow3.exe", src/main/gow3_debug.cmd $package -Force
+          $xessBase = 'https://github.com/intel/xess/raw/8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0/bin'
+          foreach ($dll in 'libxess.dll', 'libxess_fg.dll', 'libxell.dll') {
+            $dst = "$package/$dll"
+            Invoke-WebRequest "$xessBase/$dll" -OutFile $dst
+            if ((Get-Item -LiteralPath $dst).Length -le 0) { throw "Failed to fetch $dll" }
+          }
           $zip = "build/GOW3rehooked-Windows-x86_64$suffix$env:PACKAGE_SUFFIX.zip"
           Compress-Archive -Path "$package/*" -DestinationPath $zip -CompressionLevel Optimal
           ./tools/release/check-windows-zip.ps1 -Zip $zip

@@ -61,6 +61,8 @@ std::atomic<bool> cinematic_active{false};
 // the GPU null (fences only). Never destroyed: process exit tears the device down.
 std::atomic<Gpu::Renderer*> live{nullptr};
 unsigned configured_anisotropy{};
+bool configured_jitter = false;
+bool configured_capture_scene = false;
 bool render_off = std::getenv("GOW3_NULL_GPU") != nullptr;
 size_t notes_logged = 0;
 
@@ -225,6 +227,7 @@ Gpu::Renderer* Renderer() {
     }
     if (DebugEnabled()) Log(Gpu::PieceHash::UsesAes() ? "Renderer piece hash: AES-NI" : "Renderer piece hash: XXH3");
     r->SetAnisotropy(configured_anisotropy);
+    r->SetTemporalConfig(configured_jitter, configured_capture_scene);
 #ifdef _WIN32
     GuestMemory::Install();
 #endif
@@ -397,6 +400,12 @@ void Run(const std::stop_token& token) {
 // ---- Lifecycle and submission ----
 void Configure(unsigned anisotropy) { configured_anisotropy = anisotropy; }
 
+void ConfigureTemporal(bool jitter, bool capture_scene) {
+    configured_jitter = jitter;
+    configured_capture_scene = capture_scene;
+    if (auto* r = live.load(std::memory_order_acquire)) r->SetTemporalConfig(jitter, capture_scene);
+}
+
 void Start() {
     CpuProbe::Start();
     gpu_thread = std::jthread(Run);
@@ -521,6 +530,11 @@ void AwaitCopies() {
 bool DisplaySurface(u64 address, Gpu::Surface& out) {
     auto* r = live.load(std::memory_order_acquire);
     return r && address && r->FindTarget(address, out);
+}
+
+bool CaptureScene(u64 address, Gpu::SceneBundle& out) {
+    auto* r = live.load(std::memory_order_acquire);
+    return r && r->LatestScene(address, out);
 }
 
 // ---- Video frame state ----

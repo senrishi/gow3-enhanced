@@ -948,7 +948,7 @@ constexpr char kSelectClip[] = "menuItem0Select";
 // String pool offsets (from the code base) already in the script.
 constexpr u32 kMainGroup = 0x8b5d, kVideosGroup = 0x8bfc, kHelpSelect = 0x973c, kHelpText = 0x974a; // the button help line: Select / Select + Back
 // The game's rows are single strings with proportional text and scale as a whole on focus.
-constexpr float kSpacePixels = 11.6f, kColumnPixels = 450.f, kMaxValueWidth = 344.f;
+constexpr float kSpacePixels = 11.6f, kColumnPixels = 460.f, kMaxValueWidth = 344.f;
 using InitFn = void(PS4_SYSV_ABI*)(u8*);
 using GotoFn = void(PS4_SYSV_ABI*)(u8*, u32);
 InitFn original_init;
@@ -970,7 +970,7 @@ struct Setting {
 };
 constexpr std::string_view resolutions[]{"480p", "720p", "1080p", "1440p", "1800p", "4K"}, frame_rates[]{"30 FPS", "40 FPS", "60 FPS", "120 FPS", "240 FPS", "480 FPS"},
     display_modes[]{"Windowed", "Borderless", "Exclusive"}, vsync_modes[]{"FIFO", "Mailbox", "Off"}, on_off[]{"Off", "On"},
-    memory_modes[]{"Auto", "8 GB Low RAM", "Standard"}, overlay_modes[]{"Off", "Compact", "Detailed"},
+    memory_modes[]{"Auto", "Low RAM", "Standard"}, overlay_modes[]{"Off", "Compact", "Detailed"},
     msaa[]{"Off", "2x", "4x"}, filtering[]{"Trilinear", "4x", "8x", "16x"}, anti_aliasing[]{"Off", "CMAA2"},
     scalers[]{"Bilinear / Bilinear", "FSR 1 / Lanczos 2", "TAA (Native)", "AMD FSR 3.1", "Intel XeSS-SR"},
     qualities[]{"Native AA", "Quality", "Balanced", "Performance"},
@@ -1019,7 +1019,7 @@ float ValueWidth(std::string_view value) {
         {"30 FPS", 120}, {"40 FPS", 121}, {"60 FPS", 120}, {"120 FPS", 133}, {"240 FPS", 141}, {"480 FPS", 142},  // digits + an estimated 77 for " FPS"
         {"Windowed", 196}, {"Borderless", 209}, {"Exclusive", 180}, {"FIFO", 84}, {"Mailbox", 153},
         {"Off", 67}, {"On", 57}, {"2x", 42}, {"4x", 43}, {"8x", 43}, {"16x", 57},
-        {"Auto", 92}, {"8 GB Low RAM", 250}, {"Standard", 170}, {"Compact", 170}, {"Detailed", 165},
+        {"Auto", 92}, {"Low RAM", 165}, {"Standard", 170}, {"Compact", 170}, {"Detailed", 165},
         {"Trilinear", 178}, {"CMAA2", 129}, {"Bilinear / Bilinear", 344}, {"FSR 1 / Lanczos 2", 305},
         {"TAA (Native)", 230}, {"AMD FSR 3.1", 230}, {"Intel XeSS-SR", 245},
         {"Native AA", 185}, {"Quality", 135}, {"Balanced", 170}, {"Performance", 235},
@@ -1073,10 +1073,9 @@ void WriteRow(u32 row) {
         else {
             const auto value = setting.values[setting.index];
             const std::string_view localized = UI::Tr(value.data());
-            const float offset = (kMaxValueWidth - LocalizedWidth(localized, value, ValueWidth(value))) * 0.5f;
             const float width = LocalizedWidth(label, setting.label, setting.width);
             text = std::format("{}{:{}}[ArrowSelectionL] {} [ArrowSelectionR]", label, "",
-                std::max(1, int(std::lround((kColumnPixels + offset - width) / kSpacePixels))), localized);
+                std::max(2, int(std::lround((kColumnPixels - width) / kSpacePixels))), localized);
         }
     }
     WriteText(&patched[row_at[row]], kRowSize, text);

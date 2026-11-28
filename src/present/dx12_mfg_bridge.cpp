@@ -239,6 +239,7 @@ struct Dx12MfgBridge::Impl {
     decltype(&xellGetFramesReports) fn_xell_reports = nullptr;
 
     mutable std::mutex telemetry_mutex;
+    std::mutex xell_marker_mutex;
     Dx12MfgBridge::Telemetry telemetry{};
 
     bool LoadApis(bool enable_xell) {
@@ -838,12 +839,19 @@ bool Dx12MfgBridge::EndFrameAndPresent(VkCommandBuffer cmd, VkQueue vk_queue, Vk
     ID3D12CommandList* lists[]{impl_->cmd_list};
     impl_->d3d_queue->ExecuteCommandLists(1, lists);
 
-    if (impl_->xell_ctx && impl_->fn_xell_marker) impl_->fn_xell_marker(impl_->xell_ctx, pid, XELL_PRESENT_START);
+    if (impl_->xell_ctx && impl_->fn_xell_marker) {
+        std::scoped_lock lk(impl_->xell_marker_mutex);
+        impl_->fn_xell_marker(impl_->xell_ctx, pid, XELL_RENDERSUBMIT_END);
+        impl_->fn_xell_marker(impl_->xell_ctx, pid, XELL_PRESENT_START);
+    }
     impl_->fn_fg_set_pid(impl_->xefg_ctx, pid);
     const UINT sync = impl_->vsync_on ? 1u : 0u;
     const UINT flags = (!impl_->vsync_on && impl_->allow_tearing) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
     const HRESULT phr = impl_->swapchain->Present(sync, flags);
-    if (impl_->xell_ctx && impl_->fn_xell_marker) impl_->fn_xell_marker(impl_->xell_ctx, pid, XELL_PRESENT_END);
+    if (impl_->xell_ctx && impl_->fn_xell_marker) {
+        std::scoped_lock lk(impl_->xell_marker_mutex);
+        impl_->fn_xell_marker(impl_->xell_ctx, pid, XELL_PRESENT_END);
+    }
     if (FAILED(phr)) {
         Log(std::format("XeSS-FG: swapchain Present failed (0x{:08X}); resetting DX12 bridge", uint32_t(phr)));
         Shutdown();
@@ -919,8 +927,10 @@ void Dx12MfgBridge::LatencySleep(uint32_t frame_id) {
 
 void Dx12MfgBridge::Marker(uint32_t frame_id, int marker_type) {
 #ifdef _WIN32
-    if (impl_ && impl_->xell_ctx && impl_->fn_xell_marker)
+    if (impl_ && impl_->xell_ctx && impl_->fn_xell_marker) {
+        std::scoped_lock lk(impl_->xell_marker_mutex);
         impl_->fn_xell_marker(impl_->xell_ctx, frame_id, static_cast<xell_latency_marker_type_t>(marker_type));
+    }
 #else
     (void)frame_id;
     (void)marker_type;

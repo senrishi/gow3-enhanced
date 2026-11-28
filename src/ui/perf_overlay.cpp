@@ -93,8 +93,10 @@ public:
         if (s.process_ram_mb == 0) s.process_ram_mb = QueryProcessRamMb();
 
         const ImGuiViewport* vp = ImGui::GetMainViewport();
-        const ImVec2 pos = vp ? ImVec2(vp->WorkPos.x + 12.0f, vp->WorkPos.y + 12.0f) : ImVec2(12.0f, 12.0f);
-        ImGui::SetNextWindowPos(pos, ImGuiCond_Always);
+        const ImVec2 pos = vp
+            ? ImVec2(vp->WorkPos.x + vp->WorkSize.x - 12.0f, vp->WorkPos.y + 12.0f)
+            : ImVec2(12.0f, 12.0f);
+        ImGui::SetNextWindowPos(pos, ImGuiCond_Always, vp ? ImVec2(1.0f, 0.0f) : ImVec2(0.0f, 0.0f));
         ImGui::SetNextWindowBgAlpha(0.76f);
 
         constexpr ImGuiWindowFlags flags =
@@ -208,7 +210,7 @@ public:
                                    s.gpu_name.empty() ? "Vulkan" : s.gpu_name.c_str(),
                                    static_cast<unsigned long long>(s.vram_mb),
                                    s.rebar_enabled ? "On" : "Off",
-                                   s.low_sys_ram ? "8GB" : "Std",
+                                   s.low_sys_ram ? "Low" : "Std",
                                    static_cast<unsigned long long>(s.process_ram_mb));
             }
         }

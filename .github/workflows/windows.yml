@@ -376,20 +376,22 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          $zips = foreach ($platform in 'Windows', 'Linux') {
+          $candidates = foreach ($platform in 'Windows', 'Linux') {
             foreach ($cpu in '', '-AVX1') {
               "build/GOW3rehooked-$platform-x86_64$cpu.zip"
               if ($env:ENABLE_NO_UPDATER -eq 'true') { "build/GOW3rehooked-$platform-x86_64$cpu-NoUpdater.zip" }
             }
           }
-          foreach ($zip in $zips) {
-            if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) { throw "Missing release ZIP: $zip" }
+          $zips = @($candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+          if (-not $zips.Count) { throw 'No release ZIP artifacts found' }
+          if (-not ($zips | Where-Object { $_ -like '*GOW3rehooked-Windows-x86_64*.zip' })) {
+            throw 'Missing Windows release ZIP artifact'
           }
           $release = gh release view $env:RELEASE_TAG --json isDraft,assets 2>$null | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) {
-            $notes = 'Windows and Linux x86_64 builds. Extract the ZIP next to eboot.bin.'
+            $notes = 'Windows x86_64 build (Standard AVX2 and AVX1). Extract the ZIP next to eboot.bin.'
             if ($env:ENABLE_NO_UPDATER -eq 'true') { $notes += ' Choose a NoUpdater ZIP for manual updates.' }
-            gh release create $env:RELEASE_TAG --verify-tag --draft --title "GOW3rehooked $env:RELEASE_TAG" --notes $notes
+            gh release create $env:RELEASE_TAG --verify-tag --draft --title "GOW3 Enhanced $env:RELEASE_TAG" --notes $notes
             if ($LASTEXITCODE -ne 0) { throw 'Release creation failed' }
             $release = [pscustomobject]@{ isDraft = $true; assets = @() }
           }

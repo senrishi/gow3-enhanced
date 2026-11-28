@@ -10,7 +10,7 @@ namespace Gow3 {
 enum class DisplayMode { Windowed, Borderless, Fullscreen };
 enum class VSync { Fifo, Mailbox, Off }; // swapchain present mode
 enum class AntiAliasing { None, Cmaa2 };
-enum class ScalingFilter { Bilinear, Fsr1, Taa, Fsr3, Fsr4, Xess };
+enum class ScalingFilter { Bilinear, Fsr1, Taa, Fsr3, Xess };
 enum class UpscaleQuality { Native, Quality, Balanced, Performance };
 enum class FrameGeneration { Off, Fsr3, XessMfg2x, XessMfg3x, XessMfg4x };
 enum class MemoryMode { Auto, LowRam, Standard };
@@ -100,8 +100,7 @@ struct Config {
 };
 
 inline constexpr bool IsTemporalScaler(ScalingFilter filter) {
-    return filter == ScalingFilter::Taa || filter == ScalingFilter::Fsr3 ||
-           filter == ScalingFilter::Fsr4 || filter == ScalingFilter::Xess;
+    return filter == ScalingFilter::Taa || filter == ScalingFilter::Fsr3 || filter == ScalingFilter::Xess;
 }
 
 inline constexpr bool IsXessMfg(FrameGeneration fg) {
@@ -134,7 +133,6 @@ struct RenderResolution {
 inline constexpr RenderResolution EffectiveRenderResolution(const Config& config) {
     const auto& out = Resolutions[config.resolution < Resolutions.size() ? config.resolution : NativeResolution];
     const bool supports_scale = config.scaling_filter == ScalingFilter::Fsr3 ||
-                                config.scaling_filter == ScalingFilter::Fsr4 ||
                                 config.scaling_filter == ScalingFilter::Xess;
     if (!supports_scale || config.upscale_quality == UpscaleQuality::Native) {
         return {out.width, out.height, out.arena, out.dmem_mb};

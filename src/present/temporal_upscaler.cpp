@@ -3,23 +3,15 @@
 #include "present/xess_upscaler.h"
 #include "externals/fsr-vulkan/include/ffx_vk_portable.h"
 #include "externals/fsr-vulkan/include/ffx_vk_fsr3_3_1_5_bridge.h"
-#include "externals/fsr-vulkan/include/ffx_vk_fsr4_v07.h"
-#include "externals/fsr-vulkan/include/ffx_vk_fsr4_v07_assets.h"
 #include "gpu/device.h"
 #include "main/host.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
-#include <filesystem>
 #include <format>
-#include <fstream>
 #include <unordered_map>
 #include <vector>
-
-#ifdef _WIN32
-#include <windows.h>
-#endif
 
 namespace Gow3::Presenter {
 namespace {
@@ -71,26 +63,6 @@ struct HudComposePush {
     uint32_t copy_hudless;
 };
 
-std::filesystem::path ExecutableDir() {
-#ifdef _WIN32
-    wchar_t buf[MAX_PATH]{};
-    const DWORD len = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-    if (len > 0 && len < MAX_PATH) return std::filesystem::path(buf).parent_path();
-#endif
-    return std::filesystem::current_path();
-}
-
-std::vector<uint8_t> ReadFileBytes(const std::filesystem::path& path) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) return {};
-    const auto sz = in.tellg();
-    if (sz <= 0) return {};
-    std::vector<uint8_t> data(static_cast<size_t>(sz));
-    in.seekg(0);
-    if (!in.read(reinterpret_cast<char*>(data.data()), sz)) return {};
-    return data;
-}
-
 uint32_t DeviceMemType(VkPhysicalDevice pd, uint32_t bits) {
     VkPhysicalDeviceMemoryProperties props{};
     vkGetPhysicalDeviceMemoryProperties(pd, &props);
@@ -98,34 +70,6 @@ uint32_t DeviceMemType(VkPhysicalDevice pd, uint32_t bits) {
         if ((bits >> i & 1) && (props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
             return i;
     return 0;
-}
-
-FfxSurfaceFormat ToFfxSurfaceFormat(VkFormat fmt) {
-    switch (fmt) {
-    case VK_FORMAT_R16G16B16A16_SFLOAT: return FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT;
-    case VK_FORMAT_R32G32B32A32_SFLOAT: return FFX_SURFACE_FORMAT_R32G32B32A32_FLOAT;
-    case VK_FORMAT_R16G16_SFLOAT: return FFX_SURFACE_FORMAT_R16G16_FLOAT;
-    case VK_FORMAT_R32_SFLOAT: return FFX_SURFACE_FORMAT_R32_FLOAT;
-    case VK_FORMAT_R8_UNORM: return FFX_SURFACE_FORMAT_R8_UNORM;
-    case VK_FORMAT_R8G8B8A8_UNORM: return FFX_SURFACE_FORMAT_R8G8B8A8_UNORM;
-    case VK_FORMAT_R8G8B8A8_SRGB: return FFX_SURFACE_FORMAT_R8G8B8A8_SRGB;
-    case VK_FORMAT_B8G8R8A8_UNORM: return FFX_SURFACE_FORMAT_B8G8R8A8_UNORM;
-    case VK_FORMAT_B8G8R8A8_SRGB: return FFX_SURFACE_FORMAT_B8G8R8A8_SRGB;
-    case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return FFX_SURFACE_FORMAT_R11G11B10_FLOAT;
-    case VK_FORMAT_A2R10G10B10_UNORM_PACK32:
-    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return FFX_SURFACE_FORMAT_R10G10B10A2_UNORM;
-    default: return FFX_SURFACE_FORMAT_R8G8B8A8_UNORM;
-    }
-}
-
-FfxFsr4ModelPreset ToFsr4Preset(UpscaleQuality q) {
-    switch (q) {
-    case UpscaleQuality::Native: return FFX_FSR4_MODEL_PRESET_NATIVE_AA;
-    case UpscaleQuality::Quality: return FFX_FSR4_MODEL_PRESET_QUALITY;
-    case UpscaleQuality::Balanced: return FFX_FSR4_MODEL_PRESET_BALANCED;
-    case UpscaleQuality::Performance: return FFX_FSR4_MODEL_PRESET_PERFORMANCE;
-    }
-    return FFX_FSR4_MODEL_PRESET_QUALITY;
 }
 
 void BarrierGeneral(VkCommandBuffer cmd, VkImage img, bool first_use = false) {
@@ -181,16 +125,9 @@ struct TemporalUpscaler::Impl {
     // AMD FSR 3.1.4 portable upscaler
     FfxVkPortableUpscaleContext* fsr3_ctx = nullptr;
     uint32_t fsr3_rw = 0, fsr3_rh = 0, fsr3_ow = 0, fsr3_oh = 0;
-
-    // AMD FSR 4 INT8
-    bool fsr4_disabled = false;
-    bool fsr4_logged_missing = false;
-    const char* fsr4_fail_reason = nullptr;
-    FfxInterface fsr4_iface{};
-    std::vector<uint8_t> fsr4_scratch;
-    ffxContext fsr4_ctx = nullptr;
-    uint32_t fsr4_rw = 0, fsr4_rh = 0, fsr4_ow = 0, fsr4_oh = 0;
-    UpscaleQuality fsr4_quality = UpscaleQuality::Quality;
+    bool fsr3_disabled = false;
+    uint32_t fsr3_fail_rw = 0, fsr3_fail_rh = 0, fsr3_fail_ow = 0, fsr3_fail_oh = 0;
+    const char* fsr3_fail_reason = nullptr;
 
     // Intel XeSS-SR
     XessUpscaler xess;
@@ -315,18 +252,6 @@ struct TemporalUpscaler::Impl {
         fsr3_rw = fsr3_rh = fsr3_ow = fsr3_oh = 0;
     }
 
-    void DestroyFsr4() {
-        if (fsr4_ctx) {
-            ffxFsr4V07DestroyContext(&fsr4_ctx, nullptr);
-            fsr4_ctx = nullptr;
-        }
-        if (fsr4_iface.device) {
-            ffxFsr4VkDestroyContext(reinterpret_cast<FfxFsr4VkContext*>(fsr4_iface.device));
-            fsr4_iface = {};
-        }
-        fsr4_rw = fsr4_rh = fsr4_ow = fsr4_oh = 0;
-    }
-
     void DestroyFsrFg() {
         if (fsr_fg_ctx) {
             ffxVkFsr3_3_1_6FrameGenerationContextDestroy(fsr_fg_ctx);
@@ -338,7 +263,17 @@ struct TemporalUpscaler::Impl {
 
     bool EnsureFsr3(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh) {
         if (fsr3_ctx && fsr3_rw == rw && fsr3_rh == rh && fsr3_ow == ow && fsr3_oh == oh) return true;
+        if (fsr3_disabled && fsr3_fail_rw == rw && fsr3_fail_rh == rh && fsr3_fail_ow == ow && fsr3_fail_oh == oh) {
+            return false;
+        }
+        fsr3_disabled = false;
         DestroyFsr3();
+        if (rw > ow || rh > oh) {
+            fsr3_disabled = true;
+            fsr3_fail_rw = rw, fsr3_fail_rh = rh, fsr3_fail_ow = ow, fsr3_fail_oh = oh;
+            fsr3_fail_reason = "Render > Display -> TAA";
+            return false;
+        }
         const auto& vk = Vulkan::Get();
         const Gpu::DynamicCaps caps = Gpu::QueryDynamicCaps(physical);
         const FfxVkPortableDeviceInfo di{
@@ -363,136 +298,14 @@ struct TemporalUpscaler::Impl {
         };
         const FfxVkPortableResult res = ffxVkPortableUpscaleContextCreate(&di, &uci, &fsr3_ctx);
         if (res != FFX_VK_PORTABLE_OK || !fsr3_ctx) {
-            Log(std::format("FSR 3.1 upscaler init failed ({})", int(res)));
+            fsr3_disabled = true;
+            fsr3_fail_rw = rw, fsr3_fail_rh = rh, fsr3_fail_ow = ow, fsr3_fail_oh = oh;
+            fsr3_fail_reason = "FSR 3.1 init failed -> TAA";
+            Log(std::format("FSR 3.1 upscaler init failed ({}) for {}x{} -> {}x{}", int(res), rw, rh, ow, oh));
             return false;
         }
         fsr3_rw = rw, fsr3_rh = rh, fsr3_ow = ow, fsr3_oh = oh;
         Log(std::format("FSR 3.1 initialized: {}x{} -> {}x{}", rw, rh, ow, oh));
-        return true;
-    }
-
-    bool EnsureFsr4(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh, UpscaleQuality quality) {
-        if (fsr4_disabled || !Vulkan::Get().fsr4_int8_ready) return false;
-        if (fsr4_ctx && fsr4_rw == rw && fsr4_rh == rh && fsr4_ow == ow && fsr4_oh == oh && fsr4_quality == quality)
-            return true;
-        DestroyFsr4();
-
-        const auto base = ExecutableDir() / "fsr4_shaders";
-        const FfxFsr4ModelPreset preset = ToFsr4Preset(quality);
-        std::vector<std::vector<uint8_t>> shader_blobs;
-        std::vector<FfxFsr4VkShaderBlob> vk_blobs;
-        std::vector<uint8_t> init_blob, pre_weights;
-        FfxFsr4ModelVariant variant = FFX_FSR4_VARIANT_412_LITE_INT8;
-        bool loaded = false;
-
-        // Try FSR 4.1.2 INT8 (lite on non-AMD or 4.1.2 navi2 on AMD) first, then v07 INT8.
-        const std::array<FfxFsr4ModelVariant, 2> try_variants{
-            Vulkan::Get().vendor_id == 0x1002 ? FFX_FSR4_VARIANT_412_NAVI2_INT8 : FFX_FSR4_VARIANT_412_LITE_INT8,
-            FFX_FSR4_VARIANT_412_LITE_INT8,
-        };
-        for (const FfxFsr4ModelVariant v : try_variants) {
-            FfxFsr4412AssetSet set412{};
-            if (!ffxFsr4412BuildAssetSet(v, preset, ow, oh, &set412)) continue;
-            init_blob = ReadFileBytes(base / set412.initializer);
-            if (init_blob.size() < set412.expectedInitializerBytes) continue;
-            shader_blobs.clear();
-            vk_blobs.clear();
-            auto load_spv = [&](const char* rel) -> bool {
-                auto bytes = ReadFileBytes(base / rel);
-                if (bytes.size() < 4 || bytes.size() % 4 != 0) return false;
-                shader_blobs.push_back(std::move(bytes));
-                const auto& b = shader_blobs.back();
-                vk_blobs.push_back({reinterpret_cast<const uint32_t*>(b.data()), b.size(), "main"});
-                return true;
-            };
-            bool ok = load_spv(set412.pre);
-            for (uint32_t i = 0; i < set412.modelPassCount && ok; ++i) ok &= load_spv(set412.model[i]);
-            ok = ok && load_spv(set412.post) && load_spv(set412.rcas) && load_spv(set412.spdAutoExposure);
-            if (ok) {
-                variant = v;
-                loaded = true;
-                break;
-            }
-        }
-
-        if (!loaded) {
-            FfxFsr4V07AssetSet set07{};
-            if (ffxFsr4V07BuildAssetSet(preset, ow, oh, &set07)) {
-                init_blob = ReadFileBytes(base / set07.initializer);
-                pre_weights = ReadFileBytes(base / set07.prePassWeights);
-                if (init_blob.size() >= FFX_FSR4_V07_INITIALIZER_BYTES &&
-                    pre_weights.size() >= FFX_FSR4_V07_PRE_PASS_WEIGHTS_BYTES) {
-                    shader_blobs.clear();
-                    vk_blobs.clear();
-                    auto load_spv = [&](const char* rel) -> bool {
-                        auto bytes = ReadFileBytes(base / rel);
-                        if (bytes.size() < 4 || bytes.size() % 4 != 0) return false;
-                        shader_blobs.push_back(std::move(bytes));
-                        const auto& b = shader_blobs.back();
-                        vk_blobs.push_back({reinterpret_cast<const uint32_t*>(b.data()), b.size(), "main"});
-                        return true;
-                    };
-                    bool ok = load_spv(set07.pre);
-                    for (uint32_t i = 0; i < FFX_FSR4_MODEL_PASS_COUNT && ok; ++i) ok &= load_spv(set07.model[i]);
-                    ok = ok && load_spv(set07.post) && load_spv(set07.rcas) && load_spv(set07.spdAutoExposure);
-                    if (ok) {
-                        variant = FFX_FSR4_VARIANT_V07_INT8;
-                        loaded = true;
-                    }
-                }
-            }
-        }
-
-        if (!loaded) {
-            fsr4_disabled = true;
-            fsr4_fail_reason = "No fsr4_shaders -> FSR 3.1";
-            if (!fsr4_logged_missing) {
-                fsr4_logged_missing = true;
-                Log("FSR 4 INT8 shader bundle not found in fsr4_shaders/; falling back to FSR 3.1");
-            }
-            return false;
-        }
-
-        fsr4_scratch.resize(ffxFsr4VkGetScratchMemorySize());
-        FfxFsr4VkCreateInfo vk_ci{};
-        vk_ci.device = device;
-        vk_ci.physicalDevice = physical;
-        vk_ci.modelInitializer = init_blob.data();
-        vk_ci.modelInitializerSize = init_blob.size();
-        vk_ci.prePassWeights = pre_weights.empty() ? nullptr : pre_weights.data();
-        vk_ci.prePassWeightsSize = pre_weights.size();
-        vk_ci.scratchBuffer = fsr4_scratch.data();
-        vk_ci.scratchBufferSize = fsr4_scratch.size();
-        vk_ci.modelVariant = variant;
-        if (variant == FFX_FSR4_VARIANT_V07_INT8) {
-            for (size_t i = 0; i < FFX_FSR4_VK_PASS_COUNT && i < vk_blobs.size(); ++i) vk_ci.shaders[i] = vk_blobs[i];
-        } else {
-            vk_ci.extShaders = vk_blobs.data();
-            vk_ci.extShaderCount = uint32_t(vk_blobs.size());
-        }
-
-        if (ffxFsr4VkCreateContext(&vk_ci, &fsr4_iface) != VK_SUCCESS) {
-            fsr4_disabled = true;
-            Log("FSR 4 INT8 backend init failed; falling back to FSR 3.1");
-            return false;
-        }
-
-        ffxFsr4V07SetBackendInterface(&fsr4_iface);
-        ffxCreateContextDescUpscale up_ci{};
-        up_ci.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
-        up_ci.flags = FFX_UPSCALE_ENABLE_AUTO_EXPOSURE | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;
-        up_ci.maxRenderSize = {rw, rh};
-        up_ci.maxUpscaleSize = {ow, oh};
-        const ffxReturnCode_t rc = ffxFsr4V07CreateContext(&fsr4_ctx, &up_ci.header, nullptr);
-        ffxFsr4V07SetBackendInterface(nullptr);
-        if (rc != FFX_API_RETURN_OK || !fsr4_ctx) {
-            DestroyFsr4();
-            fsr4_disabled = true;
-            Log("FSR 4 INT8 context creation failed; falling back to FSR 3.1");
-            return false;
-        }
-        fsr4_rw = rw, fsr4_rh = rh, fsr4_ow = ow, fsr4_oh = oh, fsr4_quality = quality;
-        Log(std::format("FSR 4 INT8 ({}) initialized: {}x{} -> {}x{}", ffxFsr4ModelVariantName(variant), rw, rh, ow, oh));
         return true;
     }
 
@@ -564,7 +377,6 @@ void TemporalUpscaler::Initialize(VkInstance instance, VkPhysicalDevice physical
 
 void TemporalUpscaler::RetireFrame(uint64_t completed_frame_id) {
     if (!impl_ || completed_frame_id == 0) return;
-    if (impl_->fsr4_iface.device) ffxFsr4VkRetireFrame(&impl_->fsr4_iface, completed_frame_id);
     if (impl_->fsr_fg_ctx) ffxVkFsr3_3_1_6FrameGenerationContextRetireFrame(impl_->fsr_fg_ctx, completed_frame_id);
 }
 
@@ -572,7 +384,6 @@ void TemporalUpscaler::Destroy() {
     if (!impl_ || !impl_->device) return;
     impl_->xess.Destroy();
     impl_->DestroyFsrFg();
-    impl_->DestroyFsr4();
     impl_->DestroyFsr3();
     for (auto& [k, v] : impl_->imported_views) vkDestroyImageView(impl_->device, v, nullptr);
     impl_->imported_views.clear();
@@ -629,13 +440,14 @@ TemporalUpscaler::Result TemporalUpscaler::Process(
 
     ScalingFilter active_filter = filter;
     const char* fallback_note = nullptr;
+    const bool can_upscale = (rw <= ow && rh <= oh);
+    if (!can_upscale && (active_filter == ScalingFilter::Xess || active_filter == ScalingFilter::Fsr3)) {
+        active_filter = ScalingFilter::Taa;
+        fallback_note = "Render > Display -> TAA";
+    }
     if (active_filter == ScalingFilter::Xess && impl_->xess_disabled) {
         active_filter = ScalingFilter::Fsr3;
         fallback_note = impl_->xess_fail_reason ? impl_->xess_fail_reason : "XeSS unavailable -> FSR 3.1";
-    }
-    if (active_filter == ScalingFilter::Fsr4 && impl_->fsr4_disabled) {
-        active_filter = ScalingFilter::Fsr3;
-        fallback_note = impl_->fsr4_fail_reason ? impl_->fsr4_fail_reason : "FSR 4 unavailable -> FSR 3.1";
     }
     ScalingFilter executed_filter = active_filter;
 
@@ -689,86 +501,9 @@ TemporalUpscaler::Result TemporalUpscaler::Process(
         }
     }
 
-    // 2. AMD FSR 4 INT8
-    if (!upscaled_view && active_filter == ScalingFilter::Fsr4) {
-        if (impl_->EnsureTex(cmd, impl_->upscale_out, ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT, rw_usage) &&
-            impl_->EnsureFsr4(rw, rh, ow, oh, quality) &&
-            ffxFsr4VkBeginFrame(&impl_->fsr4_iface, frame_id) == VK_SUCCESS) {
-            auto reg_img = [&](VkImage img, VkImageView view, bool is_out) {
-                const FfxFsr4VkExternalImageState st{
-                    .structSize = sizeof(FfxFsr4VkExternalImageState),
-                    .image = img,
-                    .view = view,
-                    .layout = VK_IMAGE_LAYOUT_GENERAL,
-                    .stageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    .accessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-                    .restoreLayout = VK_IMAGE_LAYOUT_GENERAL,
-                    .restoreStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                    .restoreAccessMask = VkAccessFlags(is_out ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT) : VK_ACCESS_SHADER_READ_BIT),
-                };
-                ffxFsr4VkSetExternalImageState(&impl_->fsr4_iface, &st);
-            };
-            reg_img(scene.hudless_image, scene_view, false);
-            reg_img(scene.depth_image, depth_view, false);
-            reg_img(scene.motion_image, motion_view, false);
-            if (react_view) reg_img(scene.reactive_image, react_view, false);
-            reg_img(impl_->upscale_out.image, impl_->upscale_out.view, true);
-
-            auto make_res = [](VkImageView v, uint32_t w, uint32_t h, VkFormat f, bool out_uav) {
-                FfxApiResource r{};
-                r.resource = reinterpret_cast<void*>(v);
-                r.state = out_uav ? FFX_API_RESOURCE_STATE_UNORDERED_ACCESS : FFX_API_RESOURCE_STATE_COMPUTE_READ;
-                r.description.type = FFX_API_RESOURCE_TYPE_TEXTURE2D;
-                r.description.format = ToFfxSurfaceFormat(f);
-                r.description.width = w;
-                r.description.height = h;
-                r.description.depth = 1;
-                r.description.mipCount = 1;
-                return r;
-            };
-
-            ffxDispatchDescUpscale dd{};
-            dd.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
-            dd.commandList = cmd;
-            dd.color = make_res(scene_view, rw, rh, scene.hudless_format, false);
-            dd.depth = make_res(depth_view, rw, rh, VK_FORMAT_R32_SFLOAT, false);
-            dd.motionVectors = make_res(motion_view, rw, rh, VK_FORMAT_R16G16_SFLOAT, false);
-            if (react_view) dd.reactive = make_res(react_view, rw, rh, VK_FORMAT_R8_UNORM, false);
-            dd.output = make_res(impl_->upscale_out.view, ow, oh, impl_->upscale_out.format, true);
-            dd.jitterOffset = {jx, jy};
-            dd.motionVectorScale = {1.0f, 1.0f};
-            dd.renderSize = {rw, rh};
-            dd.upscaleSize = {ow, oh};
-            dd.enableSharpening = sharpness > 0.001f;
-            dd.enableAutoExposure = true;
-            dd.sharpness = sharpness;
-            dd.frameTimeDelta = dt_ms;
-            dd.preExposure = 1.0f;
-            dd.reset = scene.reset_history;
-            dd.cameraNear = 0.1f;
-            dd.cameraFar = 1000.0f;
-            dd.cameraFovAngleVertical = fov_y;
-            dd.viewSpaceToMetersFactor = 1.0f;
-
-            if (ffxFsr4V07Dispatch(&impl_->fsr4_ctx, &dd.header) == FFX_API_RETURN_OK) {
-                MemoryComputeBarrier(cmd);
-                upscaled_view = impl_->upscale_out.view;
-                executed_filter = ScalingFilter::Fsr4;
-            } else {
-                impl_->fsr4_disabled = true;
-                impl_->fsr4_fail_reason = "FSR4 dispatch failed -> FSR 3.1";
-                fallback_note = impl_->fsr4_fail_reason;
-                active_filter = ScalingFilter::Fsr3;
-            }
-        } else {
-            fallback_note = impl_->fsr4_fail_reason ? impl_->fsr4_fail_reason : "FSR4 init failed -> FSR 3.1";
-            active_filter = ScalingFilter::Fsr3;
-        }
-    }
-
-    // 3. AMD FSR 3.1.4 (portable native Vulkan)
+    // 2. AMD FSR 3.1.4 (portable native Vulkan)
     if (!upscaled_view && (active_filter == ScalingFilter::Fsr3 ||
-                           (active_filter == ScalingFilter::Taa && (ow != rw || oh != rh)))) {
+                           (active_filter == ScalingFilter::Taa && can_upscale && (ow != rw || oh != rh)))) {
         if (impl_->EnsureTex(cmd, impl_->upscale_out, ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT, rw_usage) &&
             impl_->EnsureFsr3(rw, rh, ow, oh)) {
             auto port_img = [](VkImage img, VkImageView view, VkFormat fmt, uint32_t w, uint32_t h, bool is_out) {
@@ -813,11 +548,17 @@ TemporalUpscaler::Result TemporalUpscaler::Process(
                 MemoryComputeBarrier(cmd);
                 upscaled_view = impl_->upscale_out.view;
                 executed_filter = ScalingFilter::Fsr3;
+            } else {
+                fallback_note = "FSR 3.1 dispatch failed -> TAA";
+                active_filter = ScalingFilter::Taa;
             }
+        } else {
+            fallback_note = impl_->fsr3_fail_reason ? impl_->fsr3_fail_reason : "FSR 3.1 unavailable -> TAA";
+            active_filter = ScalingFilter::Taa;
         }
     }
 
-    // 4. Built-in Native-Resolution TAA (+ RCAS sharpening)
+    // 3. Built-in Native-Resolution TAA (+ RCAS sharpening)
     if (!upscaled_view && active_filter == ScalingFilter::Taa && impl_->taa_pl) {
         const uint32_t cur = impl_->taa_hist_idx & 1u;
         const uint32_t prev = cur ^ 1u;
@@ -862,7 +603,7 @@ TemporalUpscaler::Result TemporalUpscaler::Process(
             executed_filter = ScalingFilter::Taa;
 
             if (sharpness > 0.001f && impl_->sharpen_pl &&
-                impl_->EnsureTex(cmd, impl_->upscale_out, ow, oh, VK_FORMAT_R16G16B16A16_SFLOAT, rw_usage)) {
+                impl_->EnsureTex(cmd, impl_->upscale_out, rw, rh, VK_FORMAT_R16G16B16A16_SFLOAT, rw_usage)) {
                 const float amount = sharpness * 1.5f;
                 const VkDescriptorImageInfo s_di[2]{
                     {VK_NULL_HANDLE, impl_->taa_resolved.view, VK_IMAGE_LAYOUT_GENERAL},

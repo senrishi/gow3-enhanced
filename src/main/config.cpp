@@ -52,7 +52,7 @@ bool Boolean(std::string_view value, bool& out) {
 constexpr std::array<std::string_view, 3> DisplayModes{"windowed", "borderless", "fullscreen"};
 constexpr std::array<std::string_view, 3> VSyncModes{"fifo", "mailbox", "off"};
 constexpr std::array<std::string_view, 2> AntiAliasingModes{"none", "cmaa2"};
-constexpr std::array<std::string_view, 6> ScalingFilters{"bilinear", "fsr1", "taa", "fsr3", "fsr4", "xess"};
+constexpr std::array<std::string_view, 5> ScalingFilters{"bilinear", "fsr1", "taa", "fsr3", "xess"};
 constexpr std::array<std::string_view, 4> UpscaleQualities{"native", "quality", "balanced", "performance"};
 constexpr std::array<std::string_view, 5> FrameGenerations{"off", "fsr3", "xess_mfg_2x", "xess_mfg_3x", "xess_mfg_4x"};
 constexpr std::array<std::string_view, 3> MemoryModes{"auto", "low_ram", "standard"};
@@ -127,6 +127,7 @@ Config LoadConfig(const std::filesystem::path& path) {
             valid = Choice(value, config.anti_aliasing, AntiAliasingModes);
         } else if (key == "scaling_filter") {
             if (value == "none" || value == "nearest") config.scaling_filter = ScalingFilter::Bilinear, valid = true;
+            else if (value == "fsr4") config.scaling_filter = ScalingFilter::Fsr3, valid = true;
             else valid = Choice(value, config.scaling_filter, ScalingFilters);
         } else if (key == "upscale_quality") {
             valid = Choice(value, config.upscale_quality, UpscaleQualities);

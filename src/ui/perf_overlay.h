@@ -54,7 +54,6 @@ struct Snapshot {
     uint64_t process_ram_mb = 0;
     bool low_sys_ram = false;
     bool rebar_enabled = false;
-    bool fsr4_int8_hw = false;
     bool xess_hw = false;
 };
 

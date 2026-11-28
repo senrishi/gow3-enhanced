@@ -70,7 +70,7 @@ PFN_vkReleaseFullScreenExclusiveModeEXT release_exclusive;
 u64 flipped_frame{};
 std::atomic<u64> rendered_frame{};
 std::atomic<float> output_gamma{1.f};  // sceVideoOutAdjustColor: the game's brightness option
-thread_local u64 render_frame{};
+std::atomic<u64> render_frame{};
 u64 display; // guest address of the flipped display buffer
 bool display_bgra; // its memory order (VideoOut A8R8G8B8), held as is by the renderer's RGBA image
 std::jthread thread;
@@ -526,7 +526,6 @@ void PublishPerfMetrics(bool new_frame, bool shown, bool has_scene, const Gpu::S
     snap.vram_mb = vk.vram_mb;
     snap.rebar_enabled = vk.rebar_enabled;
     snap.low_sys_ram = vk.low_sys_ram;
-    snap.fsr4_int8_hw = vk.fsr4_int8_ready;
     snap.xess_hw = vk.xess_sr_ready;
     PerfOverlay::Publish(snap);
 }
@@ -713,9 +712,13 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame) {
 
     if (use_dx12) {
         record_present_pass(frame.cmd, target_view, target_image, source, false, false);
-        u64 xid = guest_frame > present_id ? guest_frame : (present_id + 1u);
-        if (guest_frame <= present_id) {
-            // Ensure XeLL receives chronological Sim+Render markers on repeated/menu repaints too.
+        u64 xid = guest_frame;
+        if (xid <= present_id) {
+            // Atomically reserve a fresh ID so idle/duplicate presents never collide with Game:Main or GpuThread.
+            xid = perf_xell_seq.fetch_add(1, std::memory_order_acq_rel) + 1u;
+            while (xid <= present_id) {
+                xid = perf_xell_seq.fetch_add(1, std::memory_order_acq_rel) + 1u;
+            }
             dx12_bridge.Marker(u32(xid), 0 /* XELL_SIMULATION_START */);
             dx12_bridge.Marker(u32(xid), 1 /* XELL_SIMULATION_END */);
             dx12_bridge.Marker(u32(xid), 2 /* XELL_RENDERSUBMIT_START */);
@@ -724,7 +727,9 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame) {
         present_id = xid;
         u64 seq = perf_xell_seq.load(std::memory_order_relaxed);
         while (xid > seq && !perf_xell_seq.compare_exchange_weak(seq, xid, std::memory_order_relaxed)) {}
-        dx12_bridge.EndFrameAndPresent(frame.cmd, queue, frame.fence, scene, dt_ms, xid);
+        const Gpu::SceneBundle no_fg_scene{};
+        const bool send_fg_scene = has_scene && new_frame && (guest_frame > 0);
+        dx12_bridge.EndFrameAndPresent(frame.cmd, queue, frame.fence, send_fg_scene ? scene : no_fg_scene, dt_ms, xid);
         const auto t_end = std::chrono::steady_clock::now();
         PublishPerfMetrics(new_frame, shown, has_scene, scene, up_res, input, area, target_extent, latch, t_start, t_end, true, false);
         GpuThread::RecordPresent(t_start, t_acquired);
@@ -1019,10 +1024,13 @@ void BeforeInput() {
     perf_sim_start_ns.store(PresentationTiming::Now(), std::memory_order_relaxed);
     if (auto* t = timing.load(std::memory_order_acquire)) t->BeginInput();
     if (dx12_bridge.Active()) {
-        const u64 xid = perf_xell_seq.fetch_add(1, std::memory_order_relaxed) + 1u;
-        perf_cur_sim_xid.store(xid, std::memory_order_release);
-        if (intel_xell) dx12_bridge.LatencySleep(u32(xid));
-        dx12_bridge.Marker(u32(xid), 0 /* XELL_SIMULATION_START */);
+        u64 xid = perf_cur_sim_xid.load(std::memory_order_acquire);
+        if (xid == 0) {
+            xid = perf_xell_seq.fetch_add(1, std::memory_order_acq_rel) + 1u;
+            perf_cur_sim_xid.store(xid, std::memory_order_release);
+            if (intel_xell) dx12_bridge.LatencySleep(u32(xid));
+            dx12_bridge.Marker(u32(xid), 0 /* XELL_SIMULATION_START */);
+        }
         dx12_bridge.Marker(u32(xid), 6 /* XELL_INPUT_SAMPLE */);
     }
 }
@@ -1032,20 +1040,20 @@ u64 EndSimulation() {
         const s64 dt = PresentationTiming::Now() - t0;
         if (dt > 0) perf_sim_ms.store(float(double(dt) * 1e-6), std::memory_order_relaxed);
     }
-    const u64 xid = perf_cur_sim_xid.load(std::memory_order_acquire);
+    const u64 xid = perf_cur_sim_xid.exchange(0, std::memory_order_acq_rel);
     if (dx12_bridge.Active() && xid) dx12_bridge.Marker(u32(xid), 1 /* XELL_SIMULATION_END */);
     u64 ret = 0;
     if (auto* t = timing.load(std::memory_order_acquire)) ret = t->EndSimulation();
     return (ret == 0 && dx12_bridge.Active()) ? xid : ret;
 }
 void BeginRender(u64 id) {
-    render_frame = id;
+    if (id) render_frame.store(id, std::memory_order_release);
     perf_render_start_ns.store(PresentationTiming::Now(), std::memory_order_relaxed);
     if (dx12_bridge.Active() && id) dx12_bridge.Marker(u32(id), 2 /* XELL_RENDERSUBMIT_START */);
     if (auto* t = timing.load(std::memory_order_acquire)) t->Marker(id, VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
 }
 void EndRender(u64 id) {
-    rendered_frame.store(id, std::memory_order_release);
+    if (id) rendered_frame.store(id, std::memory_order_release);
     const s64 t0 = perf_render_start_ns.load(std::memory_order_relaxed);
     if (t0 > 0) {
         const s64 dt = PresentationTiming::Now() - t0;
@@ -1054,7 +1062,10 @@ void EndRender(u64 id) {
     if (dx12_bridge.Active() && id) dx12_bridge.Marker(u32(id), 3 /* XELL_RENDERSUBMIT_END */);
     if (auto* t = timing.load(std::memory_order_acquire)) t->Marker(id, VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
 }
-u64 FrameForFlip() { return render_frame ? render_frame : rendered_frame.load(std::memory_order_acquire); }
+u64 FrameForFlip() {
+    const u64 rf = render_frame.load(std::memory_order_acquire);
+    return rf ? rf : rendered_frame.load(std::memory_order_acquire);
+}
 
 void Initialize(SDL_Window* sdl_window, const Config& config) {
     window = sdl_window;

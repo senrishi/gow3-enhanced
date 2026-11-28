@@ -185,7 +185,7 @@ struct Dx12MfgBridge::Impl {
     IDXGIFactory4* factory = nullptr;
     ID3D12Device* d3d_dev = nullptr;
     ID3D12CommandQueue* d3d_queue = nullptr;
-    ID3D12CommandAllocator* cmd_alloc[2]{};
+    ID3D12CommandAllocator* cmd_alloc[3]{};
     ID3D12GraphicsCommandList* cmd_list = nullptr;
     IDXGISwapChain3* swapchain = nullptr;
     ID3D12Resource* sc_backbuffers[3]{};
@@ -195,13 +195,13 @@ struct Dx12MfgBridge::Impl {
     HANDLE fence_handle = nullptr;
     VkSemaphore vk_timeline_sem = VK_NULL_HANDLE;
     uint64_t fence_val = 0;
-    uint64_t d3d_done_val[2]{};
+    uint64_t d3d_done_val[3]{};
 
     // Interop shared textures
-    std::array<SharedImage, 2> backbuffers{};
-    std::array<SharedImage, 2> hudless{};
-    std::array<SharedImage, 2> depth{};
-    std::array<SharedImage, 2> motion{};
+    std::array<SharedImage, 3> backbuffers{};
+    std::array<SharedImage, 3> hudless{};
+    std::array<SharedImage, 3> depth{};
+    std::array<SharedImage, 3> motion{};
     uint32_t slot = 0;
     uint32_t render_w = 0, render_h = 0;
     bool vsync_on = true;
@@ -381,6 +381,7 @@ bool Dx12MfgBridge::Initialize(SDL_Window* window, VkInstance vk_instance, VkPhy
     if (FAILED(impl_->d3d_dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&impl_->d3d_queue))) ||
         FAILED(impl_->d3d_dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&impl_->cmd_alloc[0]))) ||
         FAILED(impl_->d3d_dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&impl_->cmd_alloc[1]))) ||
+        FAILED(impl_->d3d_dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&impl_->cmd_alloc[2]))) ||
         FAILED(impl_->d3d_dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, impl_->cmd_alloc[0], nullptr, IID_PPV_ARGS(&impl_->cmd_list)))) {
         Shutdown();
         return false;
@@ -533,7 +534,7 @@ void Dx12MfgBridge::Shutdown() {
     if (!impl_) return;
     if (impl_->vk_dev) vkDeviceWaitIdle(impl_->vk_dev);
     impl_->WaitD3dIdle();
-    for (uint32_t i = 0; i < 2; ++i) {
+    for (uint32_t i = 0; i < 3; ++i) {
         DestroySharedImage(impl_->vk_dev, impl_->backbuffers[i]);
         DestroySharedImage(impl_->vk_dev, impl_->hudless[i]);
         DestroySharedImage(impl_->vk_dev, impl_->depth[i]);
@@ -560,8 +561,7 @@ void Dx12MfgBridge::Shutdown() {
     }
     SafeRelease(impl_->shared_fence);
     SafeRelease(impl_->cmd_list);
-    SafeRelease(impl_->cmd_alloc[0]);
-    SafeRelease(impl_->cmd_alloc[1]);
+    for (auto*& ca : impl_->cmd_alloc) SafeRelease(ca);
     SafeRelease(impl_->d3d_queue);
     SafeRelease(impl_->d3d_dev);
     SafeRelease(impl_->factory);
@@ -569,7 +569,9 @@ void Dx12MfgBridge::Shutdown() {
     if (impl_->xefg_dll) { FreeLibrary(impl_->xefg_dll); impl_->xefg_dll = nullptr; }
     impl_->slot = 0;
     impl_->fence_val = 0;
-    impl_->d3d_done_val[0] = impl_->d3d_done_val[1] = 0;
+    impl_->d3d_done_val[0] = impl_->d3d_done_val[1] = impl_->d3d_done_val[2] = 0;
+    impl_->log_status_count = 0;
+    impl_->last_logged_fg_result = -999999;
     extent_ = {};
 #endif
 }
@@ -587,7 +589,7 @@ bool Dx12MfgBridge::BeginFrame(VkCommandBuffer cmd, uint32_t render_w, uint32_t 
         vkDeviceWaitIdle(impl_->vk_dev);
         impl_->WaitD3dIdle();
         impl_->ReleaseBackbuffers();
-        for (uint32_t i = 0; i < 2; ++i) {
+        for (uint32_t i = 0; i < 3; ++i) {
             DestroySharedImage(impl_->vk_dev, impl_->backbuffers[i]);
             DestroySharedImage(impl_->vk_dev, impl_->hudless[i]);
         }
@@ -762,10 +764,12 @@ bool Dx12MfgBridge::EndFrameAndPresent(VkCommandBuffer cmd, VkQueue vk_queue, Vk
     // DX12 side waits on the GPU timeline semaphore before reading shared textures.
     impl_->d3d_queue->Wait(impl_->shared_fence, vk_sig_val);
 
-    impl_->cmd_alloc[s]->Reset();
-    impl_->cmd_list->Reset(impl_->cmd_alloc[s], nullptr);
+    if (FAILED(impl_->cmd_alloc[s]->Reset()) || FAILED(impl_->cmd_list->Reset(impl_->cmd_alloc[s], nullptr))) {
+        return false;
+    }
 
     const UINT sc_idx = impl_->swapchain->GetCurrentBackBufferIndex();
+    if (sc_idx >= 3u || !impl_->sc_backbuffers[sc_idx]) return false;
     ID3D12Resource* sc_bb = impl_->sc_backbuffers[sc_idx];
 
     const D3D12_RESOURCE_BARRIER to_copy[]{
@@ -795,10 +799,6 @@ bool Dx12MfgBridge::EndFrameAndPresent(VkCommandBuffer cmd, VkQueue vk_queue, Vk
         to_srv[srv_n++] = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             .Transition = {impl_->motion[s].d3d, 0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE}};
         impl_->cmd_list->ResourceBarrier(srv_n, to_srv);
-
-        const xefg_swapchain_d3d12_resource_data_t bb_res{
-            XEFG_SWAPCHAIN_RES_BACKBUFFER, XEFG_SWAPCHAIN_RV_ONLY_NOW, {0, 0}, {extent_.width, extent_.height}, nullptr, D3D12_RESOURCE_STATE_COMMON};
-        impl_->fn_fg_tag_res(impl_->xefg_ctx, impl_->cmd_list, pid, &bb_res);
 
         if (impl_->hudless[s].d3d) {
             const xefg_swapchain_d3d12_resource_data_t hud_res{
@@ -842,8 +842,13 @@ bool Dx12MfgBridge::EndFrameAndPresent(VkCommandBuffer cmd, VkQueue vk_queue, Vk
     impl_->fn_fg_set_pid(impl_->xefg_ctx, pid);
     const UINT sync = impl_->vsync_on ? 1u : 0u;
     const UINT flags = (!impl_->vsync_on && impl_->allow_tearing) ? DXGI_PRESENT_ALLOW_TEARING : 0u;
-    impl_->swapchain->Present(sync, flags);
+    const HRESULT phr = impl_->swapchain->Present(sync, flags);
     if (impl_->xell_ctx && impl_->fn_xell_marker) impl_->fn_xell_marker(impl_->xell_ctx, pid, XELL_PRESENT_END);
+    if (FAILED(phr)) {
+        Log(std::format("XeSS-FG: swapchain Present failed (0x{:08X}); resetting DX12 bridge", uint32_t(phr)));
+        Shutdown();
+        return false;
+    }
 
     Telemetry t{};
     t.fg_enabled = enable_fg;
@@ -854,11 +859,12 @@ bool Dx12MfgBridge::EndFrameAndPresent(VkCommandBuffer cmd, VkQueue vk_queue, Vk
             t.fg_enabled = st.isFrameGenEnabled != 0;
             t.frames_presented = (t.fg_enabled && st.framesPresented > 0u) ? st.framesPresented : 1u;
             t.fg_result = int(st.frameGenResult);
-            if (enable_fg && (int(st.frameGenResult) != impl_->last_logged_fg_result || impl_->log_status_count < 3u)) {
+            if (enable_fg && impl_->log_status_count < 12u &&
+                (int(st.frameGenResult) != impl_->last_logged_fg_result || impl_->log_status_count < 3u)) {
                 impl_->last_logged_fg_result = int(st.frameGenResult);
                 ++impl_->log_status_count;
-                Log(std::format("XeSS-FG status: enabled={} framesPresented={} result={}",
-                                st.isFrameGenEnabled, st.framesPresented, int(st.frameGenResult)));
+                Log(std::format("XeSS-FG status: pid={} enabled={} framesPresented={} result={}",
+                                pid, st.isFrameGenEnabled, st.framesPresented, int(st.frameGenResult)));
             }
         }
     }
@@ -891,7 +897,7 @@ bool Dx12MfgBridge::EndFrameAndPresent(VkCommandBuffer cmd, VkQueue vk_queue, Vk
     const uint64_t d3d_sig = ++impl_->fence_val;
     impl_->d3d_queue->Signal(impl_->shared_fence, d3d_sig);
     impl_->d3d_done_val[s] = d3d_sig;
-    impl_->slot ^= 1u;
+    impl_->slot = (impl_->slot + 1u) % 3u;
     return true;
 #else
     (void)cmd;

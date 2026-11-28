@@ -39,6 +39,7 @@ struct DynamicCaps {
     bool storage_image_read_without_format = false;  // VkPhysicalDeviceFeatures::shaderStorageImageReadWithoutFormat
     bool shader_float16 = false;
     bool shader_int8_dot4 = false;
+    bool compute_shader_derivatives = false;         // VK_KHR_compute_shader_derivatives computeDerivativeGroupLinear
     bool subgroup_size_control = false;
     bool signed_zero_inf_nan_preserve = false;       // VkPhysicalDeviceFloatControlsProperties::shaderSignedZeroInfNanPreserveFloat32
 };

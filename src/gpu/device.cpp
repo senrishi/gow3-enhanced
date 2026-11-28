@@ -9,6 +9,7 @@
 #include <windows.h>
 #include <vulkan/vulkan_win32.h>
 #endif
+#include "externals/fsr-vulkan/include/ffx_vk_vulkan_compat.h"
 #ifndef _WIN32
 #include <dlfcn.h>
 #include <execinfo.h>
@@ -250,7 +251,7 @@ void Initialize(SDL_Window* window, const Config& config) {
     Gpu::DynamicCaps caps{};
     const VkResult created = Gpu::CreateDevice(context.physical, context.family, device_extensions, &context.device, &context.present_wait,
                                                &context.reflex, &unified_layouts, &requested, &caps);
-    context.fsr4_int8_ready = caps.shader_int8_dot4 && caps.shader_float16;
+    context.fsr4_int8_ready = caps.shader_int8_dot4 && caps.shader_float16 && caps.compute_shader_derivatives;
     context.win32_interop_ready = has_ext_mem_win32 && has_ext_sem_win32 && context.luid_valid;
     Log(std::format("Vulkan device: {} ({} {}); extensions:{}", properties.properties.deviceName, driver.driverName, driver.driverInfo, requested));
     {  // VRAM: the largest device-local heap (AMD's 256 MB BAR window is another one over the same VRAM)
@@ -361,7 +362,9 @@ bool SupportsGraphicsPipelineLibrary(VkPhysicalDevice pd, std::span<const VkExte
 
 DynamicCaps QueryDynamicCaps(VkPhysicalDevice pd, std::span<const VkExtensionProperties> available) {
     DynamicCaps c{};
-    VkPhysicalDeviceVulkan13Features f13_q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR csd_q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR};
+    const bool has_csd = HasExtension(available, VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+    VkPhysicalDeviceVulkan13Features f13_q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, has_csd ? &csd_q : nullptr};
     VkPhysicalDeviceVulkan12Features f12_q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13_q};
     VkPhysicalDeviceFeatures2 f2_q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12_q};
     vkGetPhysicalDeviceFeatures2(pd, &f2_q);
@@ -370,6 +373,7 @@ DynamicCaps QueryDynamicCaps(VkPhysicalDevice pd, std::span<const VkExtensionPro
     c.storage_image_read_without_format = f2_q.features.shaderStorageImageReadWithoutFormat != VK_FALSE;
     c.shader_float16 = f12_q.shaderFloat16 != VK_FALSE;
     c.shader_int8_dot4 = f13_q.shaderIntegerDotProduct != VK_FALSE && f12_q.shaderInt8 != VK_FALSE;
+    c.compute_shader_derivatives = has_csd && csd_q.computeDerivativeGroupLinear != VK_FALSE;
     c.subgroup_size_control = f13_q.subgroupSizeControl != VK_FALSE;
     c.maintenance5 = SupportsMaintenance5(pd, available);
 
@@ -639,6 +643,12 @@ VkResult CreateDevice(VkPhysicalDevice pd, u32 family, std::span<const char* con
         f.shaderStorageImageMultisample = f.shaderStorageImageArrayDynamicIndexing = VK_TRUE;
     }
     if (temp_stats) ext.push_back(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME);
+    VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR csd{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COMPUTE_SHADER_DERIVATIVES_FEATURES_KHR, nullptr, VK_FALSE, VK_TRUE};
+    if (dc.compute_shader_derivatives) {
+        ext.push_back(VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME);
+        csd.pNext = dcc.pNext, dcc.pNext = &csd;
+    }
     VkPhysicalDeviceMaintenance5FeaturesKHR m5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR, nullptr, VK_TRUE};  // sized index binding
     if (SupportsMaintenance5(pd, available)) ext.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME), m5.pNext = dcc.pNext, dcc.pNext = &m5;
     ext.insert(ext.end(), extensions.begin(), extensions.end());

@@ -3,7 +3,7 @@
 <p align="center"><i>“Hope is what makes us strong. It is why we are here. It is what we fight with when all else is lost.”</i></p>
 
 <p align="center">
-  A performance- and upscaling-focused Windows fork of <a href="https://github.com/cuesta4/GOW3rehooked"><b>GOW3rehooked</b></a> for running <b>God of War III Remastered</b> smoothly on modern GPUs — combining upstream <code>v0.2.7-alpha</code> rendering improvements with native <b>Intel XeSS-SR</b>, <b>AMD FSR 3.1.4</b>, <b>XeSS-FG (XMX 2x/3x/4x) + XeLL</b>, <b>FSR 3.1.6 FG (2x)</b>, a live <b>Performance Overlay (F3)</b>, and <b>8 GB RAM / Intel Arc</b> optimizations.
+  A performance- and upscaling-focused Windows fork of <a href="https://github.com/cuesta4/GOW3rehooked"><b>GOW3rehooked</b></a> for running <b>God of War III Remastered</b> smoothly on modern GPUs — combining upstream <code>v0.2.7-alpha</code> rendering improvements with native <b>Intel XeSS-SR</b>, <b>AMD FSR 4 (INT8)</b>, <b>AMD FSR 3.1.4</b>, <b>XeSS-FG (XMX 2x/3x/4x) + XeLL</b>, <b>FSR 3.1.6 FG (2x)</b>, a live <b>Performance Overlay (F3)</b>, and <b>8 GB RAM / Intel Arc</b> optimizations.
 </p>
 
 <p align="center">
@@ -28,6 +28,7 @@ Built on top of **GOW3rehooked (`v0.2.7-alpha`)**, this fork includes all upstre
 
 - **Temporal Upscaling (`Graphics → Scaler`):**
   - **Intel XeSS-SR** (`libxess.dll`, XMX hardware acceleration on Intel Arc GPUs, DP4a fallback on other GPUs)
+  - **AMD FSR 4** (native Vulkan v07 INT8/DP4a neural upscaler using bundled `fsr4_shaders/`, running cross-vendor on Vulkan 1.3 + `VK_KHR_compute_shader_derivatives` + DP4a GPUs)
   - **AMD FSR 3.1.4** (portable native Vulkan backend)
   - **Native TAA** (+ configurable **RCAS Sharpness** `0%–100%`)
   - Presets: **Native AA (100%)**, **Quality (67%)**, **Balanced (59%)**, **Performance (50%)**
@@ -80,6 +81,7 @@ Built on top of **GOW3rehooked (`v0.2.7-alpha`)**, this fork includes all upstre
    ├── libxess.dll
    ├── libxess_fg.dll
    ├── libxell.dll
+   ├── fsr4_shaders\      FSR 4 v07 INT8 neural shader & weight blobs
    ├── licenses\
    └── _rehooked_\        shader recipes; settings, saves, and logs live here
    ```
@@ -135,8 +137,8 @@ Built on top of **GOW3rehooked (`v0.2.7-alpha`)**, this fork includes all upstre
 | **MSAA** | Off, **2x**, 4x | Hardware MSAA (automatically disabled when Temporal Scaler or FG is active). |
 | **Texture Filtering** | **Trilinear**, 4x, 8x, 16x | Anisotropic texture sharpness. |
 | **Post Effects** | **Off**, CMAA2, Fast Adaptive AA | Post-process anti-aliasing pass (`CMAA2` or `Fast Adaptive AA`). |
-| **Scaler** | **Bilinear**, FSR 1 / Lanczos 2, TAA (Native), AMD FSR 3.1, Intel XeSS-SR | Upscaling, separable Lanczos 2 downscaling, and temporal AA backend. |
-| **Upscale Quality** | **Native AA**, Quality, Balanced, Performance | Render scale for FSR 3.1 and XeSS-SR (`100%` / `67%` / `59%` / `50%`). |
+| **Scaler** | **Bilinear**, FSR 1 / Lanczos 2, TAA (Native), AMD FSR 3.1, AMD FSR 4, Intel XeSS-SR | Upscaling, separable Lanczos 2 downscaling, and temporal AA backend. |
+| **Upscale Quality** | **Native AA**, Quality, Balanced, Performance | Render scale for FSR 3.1, FSR 4, and XeSS-SR (`100%` / `67%` / `59%` / `50%`). |
 | **Sharpness** | 0%, 25%, 50%, **75%**, 100% | Post-upscale RCAS sharpening strength. |
 | **Frame Generation** | **Off**, FSR 3.1 FG (2x), XeSS MFG 2x, XeSS MFG 3x, XeSS MFG 4x | `FSR 3.1 FG` runs on Vulkan; `XeSS MFG` uses Windows DX12 interop (`libxess_fg.dll`). |
 | **Intel XeLL** | Off, **On** | Intel Low Latency pacing & frame telemetry alongside XeSS MFG. |

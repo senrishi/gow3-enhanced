@@ -24,6 +24,7 @@ const char* ScalerLabel(ScalingFilter f) {
     case ScalingFilter::Fsr1: return "FSR 1";
     case ScalingFilter::Taa: return "TAA (Native)";
     case ScalingFilter::Fsr3: return "AMD FSR 3.1";
+    case ScalingFilter::Fsr4: return "AMD FSR 4";
     case ScalingFilter::Xess: return "Intel XeSS-SR";
     }
     return "Unknown";

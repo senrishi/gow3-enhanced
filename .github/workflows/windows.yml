@@ -208,6 +208,7 @@ jobs:
             @('Dear ImGui', 'src/externals/imgui/LICENSE.txt'),
             @('stb', 'src/externals/stb/LICENSE'),
             @('AMD FidelityFX Super Resolution 1', 'src/present/fsr/LICENSE.txt'),
+            @('AMD FidelityFX FSR 4 v07 INT8 shaders', 'licenses/FSR4-v07-MIT.txt'),
             @('AMD FidelityFX / UniversalScalers-Vulkan', 'licenses/UniversalScalers-Vulkan-MIT.txt'),
             @('Intel CMAA2, Copyright Intel Corporation', 'licenses/Apache-2.0.txt'),
             @('Intel XeSS SDK 3.0.2', 'licenses/Intel-XeSS-ISSL.txt'),
@@ -232,22 +233,22 @@ jobs:
                        'The executables also contain the third-party components below. The full texts of the licenses they name are in this folder.')
           foreach ($c in $components) { $notices += '', $rule, $c[0], $rule, '', (Get-Content -LiteralPath $c[1] -Raw).Trim("`r`n".ToCharArray()) }
           $package = 'build/package'
-          New-Item -ItemType Directory -Path "$package/licenses", "$package/_rehooked_/shader_cache" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$package/licenses", "$package/_rehooked_/shader_cache", "$package/fsr4_shaders" -Force | Out-Null
           Copy-Item licenses/* "$package/licenses"
           # The shader variants of a full playthrough: the first AOT preparation starts with them.
           Copy-Item assets/shader_cache/recipes-hash2-aes.bin "$package/_rehooked_/shader_cache"
+          Copy-Item assets/fsr4_shaders/* "$package/fsr4_shaders"
           Set-Content -LiteralPath "$package/licenses/THIRD-PARTY-NOTICES.txt" -Value $notices -Encoding utf8
           $binaries = if ($env:VARIANT -eq 'ivybridge') { 'build/ivybridge' } else { 'build' }
           $suffix = if ($env:VARIANT -eq 'ivybridge') { '-AVX1' } else { '' }
           if ($env:PACKAGE_SUFFIX -eq '-NoUpdater') { $binaries += '/no-updater' }
           Copy-Item "$binaries/gow3.exe", src/main/gow3_debug.cmd $package -Force
-          $xessBase = 'https://raw.githubusercontent.com/intel/xess/8fe81bdbbaf00b3c1b733fd0d830c333dc84e6f0/bin'
           foreach ($dll in 'libxess.dll', 'libxess_fg.dll', 'libxell.dll') {
-            $dst = "$package/$dll"
-            curl.exe -fsSL --retry 5 --retry-delay 5 --retry-all-errors "$xessBase/$dll" -o $dst
-            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $dst) -or (Get-Item -LiteralPath $dst).Length -lt 100000) {
-              throw "Failed to fetch $dll (exit $LASTEXITCODE)"
+            $src = "assets/runtime/$dll"
+            if (-not (Test-Path -LiteralPath $src) -or (Get-Item -LiteralPath $src).Length -lt 100000) {
+              throw "Missing committed runtime DLL: $src"
             }
+            Copy-Item $src "$package/$dll" -Force
           }
           $zip = "build/GOW3rehooked-Windows-x86_64$suffix$env:PACKAGE_SUFFIX.zip"
           Compress-Archive -Path "$package/*" -DestinationPath $zip -CompressionLevel Optimal

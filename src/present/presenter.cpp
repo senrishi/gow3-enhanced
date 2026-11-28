@@ -648,7 +648,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame) {
                 area.extent};
     }
 
-    const bool probe = !use_dx12 && shown && probe_pipeline && Splash::NeedsFrameProbe();
+    const bool probe = shown && probe_pipeline && Splash::NeedsFrameProbe();
     if (probe) vkCmdResetQueryPool(frame.cmd, probe_queries, slot, 1);
     // One barrier: the swapchain image (acquired at the color output stage) to a render target, the renderer's earlier
     // writes to the display buffer (same queue) visible to the pass's texture reads, and the previous use of this frame's
@@ -684,6 +684,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame) {
 
     TemporalUpscaler::Result up_res{};
     if (has_scene) {
+        Splash::Reveal();
         const u64 fid = next_upscaler_frame_id++;
         slot_frame_ids[slot] = fid;
         const bool run_fsr_fg = !use_dx12 && frame_generation == FrameGeneration::Fsr3;
@@ -757,7 +758,7 @@ void Draw(s64 latch, u64 address, bool bgra, u64 guest_frame) {
     };
 
     if (use_dx12) {
-        record_present_pass(frame.cmd, target_view, target_image, source, false, false);
+        record_present_pass(frame.cmd, target_view, target_image, source, probe, false);
         const u64 pid = dx12_present_pid.fetch_add(1, std::memory_order_acq_rel) + 1u;
         present_id = pid;
         {

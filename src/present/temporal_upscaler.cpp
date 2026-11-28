@@ -829,7 +829,10 @@ TemporalUpscaler::Result TemporalUpscaler::Process(
                 impl_->fsr4_fail_reason = "FSR 4 dispatch failed -> FSR 3.1";
                 fallback_note = impl_->fsr4_fail_reason;
                 active_filter = ScalingFilter::Fsr3;
-                Log(std::format("FSR 4 v07 INT8 dispatch failed (regs_ok={} rc={}); falling back to FSR 3.1", regs_ok, int(disp_rc)));
+                Log(std::format("FSR 4 v07 INT8 dispatch failed (regs_ok={} rc={} fmt={}); falling back to FSR 3.1",
+                                regs_ok, int(disp_rc), int(scene.hudless_format)));
+                vkDeviceWaitIdle(impl_->device);
+                impl_->DestroyFsr4();
             }
         } else {
             fallback_note = impl_->fsr4_fail_reason ? impl_->fsr4_fail_reason : "FSR 4 unavailable -> FSR 3.1";

@@ -34,7 +34,7 @@
 #define MAX_DESC_SETS       128   /* per pool — up to 29 FSR4/SPD/RCAS passes */
 #define NUM_POOL_FRAMES       3   /* maximum unretired host dispatches */
 #define MAX_STAGING          32
-#define MAX_EXTERNAL_IMAGES   8   /* color, depth, motion, output + host slack */
+#define MAX_EXTERNAL_IMAGES  64   /* color, depth, motion, output + multi-slot slack */
 #define CBUF_FRAME_BYTES   (512 * 1024)
 #define CBUF_RING_BYTES    (CBUF_FRAME_BYTES * NUM_POOL_FRAMES)
 
@@ -684,17 +684,31 @@ static VkFormat toVkFmt(FfxSurfaceFormat f)
 {
     switch(f) {
     case FFX_SURFACE_FORMAT_R32G32B32A32_FLOAT:  return VK_FORMAT_R32G32B32A32_SFLOAT;
+    case FFX_SURFACE_FORMAT_R32G32B32A32_UINT:   return VK_FORMAT_R32G32B32A32_UINT;
     case FFX_SURFACE_FORMAT_R16G16B16A16_FLOAT:  return VK_FORMAT_R16G16B16A16_SFLOAT;
+    case FFX_SURFACE_FORMAT_R32G32_FLOAT:        return VK_FORMAT_R32G32_SFLOAT;
     case FFX_SURFACE_FORMAT_R16G16_FLOAT:        return VK_FORMAT_R16G16_SFLOAT;
     case FFX_SURFACE_FORMAT_R32_FLOAT:           return VK_FORMAT_R32_SFLOAT;
     case FFX_SURFACE_FORMAT_R32_UINT:            return VK_FORMAT_R32_UINT;
     case FFX_SURFACE_FORMAT_R16_FLOAT:           return VK_FORMAT_R16_SFLOAT;
     case FFX_SURFACE_FORMAT_R8G8B8A8_UNORM:      return VK_FORMAT_R8G8B8A8_UNORM;
+    case FFX_SURFACE_FORMAT_R8G8B8A8_SNORM:      return VK_FORMAT_R8G8B8A8_SNORM;
+    case FFX_SURFACE_FORMAT_R8G8B8A8_SRGB:       return VK_FORMAT_R8G8B8A8_SRGB;
+    case FFX_SURFACE_FORMAT_R8G8B8A8_TYPELESS:   return VK_FORMAT_R8G8B8A8_UNORM;
+    case FFX_SURFACE_FORMAT_B8G8R8A8_UNORM:      return VK_FORMAT_B8G8R8A8_UNORM;
+    case FFX_SURFACE_FORMAT_B8G8R8A8_SRGB:       return VK_FORMAT_B8G8R8A8_SRGB;
+    case FFX_SURFACE_FORMAT_B8G8R8A8_TYPELESS:   return VK_FORMAT_B8G8R8A8_UNORM;
     case FFX_SURFACE_FORMAT_R11G11B10_FLOAT:     return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
+    case FFX_SURFACE_FORMAT_R10G10B10A2_UNORM:   return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
     case FFX_SURFACE_FORMAT_R16G16_UINT:         return VK_FORMAT_R16G16_UINT;
+    case FFX_SURFACE_FORMAT_R16_UNORM:           return VK_FORMAT_R16_UNORM;
+    case FFX_SURFACE_FORMAT_R16_SNORM:           return VK_FORMAT_R16_SNORM;
+    case FFX_SURFACE_FORMAT_R16_UINT:            return VK_FORMAT_R16_UINT;
     case FFX_SURFACE_FORMAT_R8_UINT:             return VK_FORMAT_R8_UINT;
     case FFX_SURFACE_FORMAT_R8_UNORM:            return VK_FORMAT_R8_UNORM;
-    default:                                      return VK_FORMAT_UNDEFINED;
+    case FFX_SURFACE_FORMAT_R8G8_UNORM:          return VK_FORMAT_R8G8_UNORM;
+    case FFX_SURFACE_FORMAT_R8G8_UINT:           return VK_FORMAT_R8G8_UINT;
+    default:                                     return VK_FORMAT_UNDEFINED;
     }
 }
 

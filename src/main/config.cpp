@@ -51,7 +51,7 @@ bool Boolean(std::string_view value, bool& out) {
 
 constexpr std::array<std::string_view, 3> DisplayModes{"windowed", "borderless", "fullscreen"};
 constexpr std::array<std::string_view, 3> VSyncModes{"fifo", "mailbox", "off"};
-constexpr std::array<std::string_view, 2> AntiAliasingModes{"none", "cmaa2"};
+constexpr std::array<std::string_view, 3> AntiAliasingModes{"none", "cmaa2", "faaa"};
 constexpr std::array<std::string_view, 5> ScalingFilters{"bilinear", "fsr1", "taa", "fsr3", "xess"};
 constexpr std::array<std::string_view, 4> UpscaleQualities{"native", "quality", "balanced", "performance"};
 constexpr std::array<std::string_view, 5> FrameGenerations{"off", "fsr3", "xess_mfg_2x", "xess_mfg_3x", "xess_mfg_4x"};

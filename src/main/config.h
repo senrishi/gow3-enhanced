@@ -9,7 +9,7 @@
 namespace Gow3 {
 enum class DisplayMode { Windowed, Borderless, Fullscreen };
 enum class VSync { Fifo, Mailbox, Off }; // swapchain present mode
-enum class AntiAliasing { None, Cmaa2 };
+enum class AntiAliasing { None, Cmaa2, Faaa };
 enum class ScalingFilter { Bilinear, Fsr1, Taa, Fsr3, Xess };
 enum class UpscaleQuality { Native, Quality, Balanced, Performance };
 enum class FrameGeneration { Off, Fsr3, XessMfg2x, XessMfg3x, XessMfg4x };
@@ -145,6 +145,16 @@ inline constexpr RenderResolution EffectiveRenderResolution(const Config& config
     if (w >= out.width || h >= out.height) return {out.width, out.height, out.arena, out.dmem_mb};
     const unsigned arena = w <= 1920 ? 0x70u : w <= 2560 ? 0x78u : w <= 3200 ? 0x82u : 0x8eu;
     return {w, h, arena, CalculateExtraDmemMb(arena)};
+}
+
+// MSAA above the game's 2x grows its two color targets and its depth/stencil (4 + 4 + 4 + 1 bytes a sample) inside the
+// Video Arena, and the texture heap (the arena's largest free block - 256 MiB) loses them: at 2160p 4x it fell to 768 MiB
+// and streaming overflowed it, so failed allocations left textures sharing one block (#97). Those bytes go back here.
+inline constexpr unsigned VideoArenaHighByte(const Config& c) {
+    const RenderResolution r = EffectiveRenderResolution(c);
+    const unsigned eff_msaa = EffectiveMsaa(c);
+    const unsigned long long msaa = eff_msaa > 2 ? 13ull * r.width * r.height * (eff_msaa - 2) : 0;
+    return r.arena + unsigned((msaa + (16ull << 20) - 1) >> 24);
 }
 
 unsigned SystemRamMb();

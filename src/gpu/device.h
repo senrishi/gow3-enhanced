@@ -40,6 +40,7 @@ struct DynamicCaps {
     bool shader_float16 = false;
     bool shader_int8_dot4 = false;
     bool subgroup_size_control = false;
+    bool signed_zero_inf_nan_preserve = false;       // VkPhysicalDeviceFloatControlsProperties::shaderSignedZeroInfNanPreserveFloat32
 };
 
 void ConfigureMemoryMode(Gow3::MemoryMode mode);

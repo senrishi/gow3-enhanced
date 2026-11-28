@@ -1,9 +1,9 @@
 <h1 align="center">GOW3 Enhanced</h1>
 
-<p align="center"><i>“Your pawn has failed you, Gaia. Perhaps you should have chosen the other one!”</i></p>
+<p align="center"><i>“Hope is what makes us strong. It is why we are here. It is what we fight with when all else is lost.”</i></p>
 
 <p align="center">
-  A performance- and upscaling-focused Windows fork of <a href="https://github.com/cuesta4/GOW3rehooked"><b>GOW3rehooked</b></a> for running <b>God of War III Remastered</b> smoothly on modern GPUs — with native <b>Intel XeSS-SR</b>, <b>AMD FSR 3.1.4</b>, <b>XeSS-FG (XMX 2x/3x/4x) + XeLL</b>, <b>FSR 3.1.6 FG (2x)</b>, a live <b>Performance Overlay (F3)</b>, and <b>8 GB RAM / Intel Arc</b> optimizations.
+  A performance- and upscaling-focused Windows fork of <a href="https://github.com/cuesta4/GOW3rehooked"><b>GOW3rehooked</b></a> for running <b>God of War III Remastered</b> smoothly on modern GPUs — combining upstream <code>v0.2.7-alpha</code> rendering improvements with native <b>Intel XeSS-SR</b>, <b>AMD FSR 3.1.4</b>, <b>XeSS-FG (XMX 2x/3x/4x) + XeLL</b>, <b>FSR 3.1.6 FG (2x)</b>, a live <b>Performance Overlay (F3)</b>, and <b>8 GB RAM / Intel Arc</b> optimizations.
 </p>
 
 <p align="center">
@@ -24,7 +24,7 @@
 
 ## What's New in This Build
 
-Built on top of **GOW3rehooked**, this fork focuses on smooth high-FPS gameplay, temporal upscaling, multi-frame generation, and low-RAM stability:
+Built on top of **GOW3rehooked (`v0.2.7-alpha`)**, this fork includes all upstream fixes (Fast Adaptive AA, 2-pass Lanczos 2 downscaling, deferred GPL LTO / AOT linking, 4K + 4x MSAA Video Arena sizing, OOM block reclamation, Polaris cubemap fixes, and shader-cache race fixes) plus:
 
 - **Temporal Upscaling (`Graphics → Scaler`):**
   - **Intel XeSS-SR** (`libxess.dll`, XMX hardware acceleration on Intel Arc GPUs, DP4a fallback on other GPUs)
@@ -32,6 +32,8 @@ Built on top of **GOW3rehooked**, this fork focuses on smooth high-FPS gameplay,
   - **Native TAA** (+ configurable **RCAS Sharpness** `0%–100%`)
   - Presets: **Native AA (100%)**, **Quality (67%)**, **Balanced (59%)**, **Performance (50%)**
   - *Smart supersampling guard:* if your configured game resolution is larger than your monitor viewport (for example `1080p` + `Native AA` on a `768p` screen), it safely falls back to TAA instead of failing or artifacting.
+- **Post-Process AA (`Graphics → Post Effects`):**
+  - **CMAA2** and **Fast Adaptive AA (FAAA)** alongside `Off`.
 - **Frame Generation & Low Latency (`Graphics → Frame Generation` & `Intel XeLL`):**
   - **Intel XeSS-FG XMX MFG (`2x`, `3x`, `4x`)** on Windows via a triple-buffered Vulkan $\leftrightarrow$ DX12 zero-copy interop swapchain (`libxess_fg.dll`) with lockstep `+1` frame-ID synchronization.
   - **Intel XeLL (`libxell.dll`)** low-latency pacing and `Sim` / `Rnd` / `Pres` pipeline telemetry integrated cleanly with XeSS-FG.
@@ -132,8 +134,8 @@ Built on top of **GOW3rehooked**, this fork focuses on smooth high-FPS gameplay,
 | --- | --- | --- |
 | **MSAA** | Off, **2x**, 4x | Hardware MSAA (automatically disabled when Temporal Scaler or FG is active). |
 | **Texture Filtering** | **Trilinear**, 4x, 8x, 16x | Anisotropic texture sharpness. |
-| **Post Effects** | **Off**, CMAA2 | Post-process anti-aliasing pass. |
-| **Scaler** | **Bilinear**, FSR 1 / Lanczos 2, TAA (Native), AMD FSR 3.1, Intel XeSS-SR | Upscaling & temporal AA backend. |
+| **Post Effects** | **Off**, CMAA2, Fast Adaptive AA | Post-process anti-aliasing pass (`CMAA2` or `Fast Adaptive AA`). |
+| **Scaler** | **Bilinear**, FSR 1 / Lanczos 2, TAA (Native), AMD FSR 3.1, Intel XeSS-SR | Upscaling, separable Lanczos 2 downscaling, and temporal AA backend. |
 | **Upscale Quality** | **Native AA**, Quality, Balanced, Performance | Render scale for FSR 3.1 and XeSS-SR (`100%` / `67%` / `59%` / `50%`). |
 | **Sharpness** | 0%, 25%, 50%, **75%**, 100% | Post-upscale RCAS sharpening strength. |
 | **Frame Generation** | **Off**, FSR 3.1 FG (2x), XeSS MFG 2x, XeSS MFG 3x, XeSS MFG 4x | `FSR 3.1 FG` runs on Vulkan; `XeSS MFG` uses Windows DX12 interop (`libxess_fg.dll`). |
@@ -178,6 +180,6 @@ Open **Controls and Extras** from the title menu or pause **Options** menu (`W`/
 - **[cuesta4/GOW3rehooked](https://github.com/cuesta4/GOW3rehooked)** — upstream recompilation, renderer, AOT pipeline, menus, and save system.
 - **[shadPS4](https://github.com/shadps4-emu/shadPS4)** — underlying PS4 kernel, loader, and system libraries.
 - **kvicken**, **SpartanPort**, and **Celogamez** — resolution patches, cheats, and visual patches.
-- **Third-party SDKs & libraries:** [Intel XeSS SDK 3.0.2 (`libxess`, `libxess_fg`, `libxell`)](https://github.com/intel/xess), [UniversalScalers-Vulkan / AMD FidelityFX](licenses/UniversalScalers-Vulkan-MIT.txt), [AMD FSR 1](src/present/fsr/LICENSE.txt), [Intel CMAA2](licenses/Apache-2.0.txt), SDL3, Dear ImGui, FFmpeg, shaderc/glslang/SPIRV-Tools, Zydis, Xbyak, xxHash, Zstandard, fmt, magic_enum, stb, LibAtrac9, Cinzel.
+- **Third-party SDKs & libraries:** [Intel XeSS SDK 3.0.2 (`libxess`, `libxess_fg`, `libxell`)](https://github.com/intel/xess), [UniversalScalers-Vulkan / AMD FidelityFX](licenses/UniversalScalers-Vulkan-MIT.txt), [AMD FSR 1](src/present/fsr/LICENSE.txt), [Intel CMAA2](licenses/Apache-2.0.txt), [Fast Adaptive AA](licenses/Fast-Adaptive-AA.txt), SDL3, Dear ImGui, FFmpeg, shaderc/glslang/SPIRV-Tools, Zydis, Xbyak, xxHash, Zstandard, fmt, magic_enum, stb, LibAtrac9, Cinzel.
 
 Licensed under the **GNU General Public License v2.0 or later** ([COPYING](COPYING)).

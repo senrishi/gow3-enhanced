@@ -106,7 +106,7 @@ void ApplyGamePatches(Core::Module& eboot, const Config& config) {
             value(site.rva, (site.height ? 1080 : 1920) / divisor, u32(site.height ? render.height : render.width) / divisor, site.size);
         }
     }
-    value(0x3cd918, 0x50000000, render.arena << 24);
+    value(0x3cd918, 0x50000000, VideoArenaHighByte(config) << 24);
     const unsigned msaa = EffectiveMsaa(config);
     if (msaa != 2) value(0x3cdcd0, 1, std::countr_zero(msaa));
     if (config.fps != 60) { // Keep swing normalization at the original 59.94 Hz for every other rate.

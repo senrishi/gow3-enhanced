@@ -328,8 +328,23 @@ std::shared_future<CompiledPipeline> Renderer::Impl::AsyncPipeline(u64 h, Shader
             CompiledPipeline pl{};
             const auto t = std::chrono::steady_clock::now();
             PlOrigin origin = urgent ? kPlHit : kPlAheadHit;
-            if (caps.cache_control && probe) pl = CreateMonolithicPipeline(vs, ps, gs, state, true);
-            if (!pl.main) pl = CreateMonolithicPipeline(vs, ps, gs, state, false), origin = urgent ? kPlMiss : kPlAhead;
+            if (caps.path == ShaderPath::Gpl && has_ps) {
+                const VkPipeline vi = gpl_vi[std::min<u8>(state.topology_class, 2)];
+                const VkPipeline prerast = GetGplPreRaster(vs, gs, state);
+                const VkPipeline fs = GetGplFragShader(ps, state);
+                const VkPipeline foi = GetGplFragOutput(state, false);
+                const bool need_sq = state.NeedsSquarePipeline(caps);
+                const VkPipeline foi_sq = need_sq ? GetGplFragOutput(state, true) : VK_NULL_HANDLE;
+                if (vi && prerast && fs && foi && (!need_sq || foi_sq)) {
+                    const VkPipeline libs[4]{vi, prerast, fs, foi};
+                    if (probe) pl = LinkGplPair(libs, foi_sq, GplLink::CachedLto);
+                    if (!pl.main) pl = LinkGplPair(libs, foi_sq, GplLink::Unoptimized), origin = urgent ? kPlGplLink : kPlAhead;
+                }
+            }
+            if (!pl.main) {
+                if (caps.cache_control && probe) pl = CreateMonolithicPipeline(vs, ps, gs, state, true);
+                if (!pl.main) pl = CreateMonolithicPipeline(vs, ps, gs, state, false), origin = urgent ? kPlMiss : kPlAhead;
+            }
             const u32 us = u32(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t).count());
             CompiledPipeline ret = pl;
             {
@@ -463,7 +478,7 @@ bool Renderer::Impl::ExtractDiscoverPipelineState(bool rect, bool rect_vs, bool 
 }
 
 void Renderer::Impl::EnqueuePipeline(u64 vs_key, u64 ps_key, bool has_gs, const FixedPipelineState& raw_state) {
-    if (!vs_key || (caps.path != ShaderPath::Monolithic && !(caps.path == ShaderPath::Gpl && !ps_key))) return;
+    if (!vs_key || caps.path == ShaderPath::Objects || (caps.path == ShaderPath::Gpl && caps.gpl_fast_link && ps_key)) return;
     ShaderRef vs{}, ps{}, gs{};
     u64 gs_mask = 0;
     {
@@ -526,7 +541,8 @@ void Renderer::Impl::Discover(const CpuRead& cpu, Pos to, bool urgent) {
             const u64 vs_key = Enqueue(Gcn::Stage::Vertex, vs_addr, &sh[0x4C], cpu, sh[0x4A], sh[0x4B], rect_vs, urgent);
             const bool want_ps = ps_addr && (mode == 1 || (ctx[0x203] & 0x41));
             const u64 ps_key = want_ps ? Enqueue(Gcn::Stage::Pixel, ps_addr, &sh[0x0C], cpu, sh[0x0A], sh[0x0B], rect, urgent) : 0;
-            if ((caps.path == ShaderPath::Monolithic || (caps.path == ShaderPath::Gpl && !ps_key)) && vs_key && !(want_ps && mode == 1 && !ps_key)) {
+            if ((caps.path == ShaderPath::Monolithic || (caps.path == ShaderPath::Gpl && (!ps_key || !caps.gpl_fast_link))) &&
+                vs_key && !(want_ps && mode == 1 && !ps_key)) {
                 FixedPipelineState raw_state{};
                 if (ExtractDiscoverPipelineState(rect, rect_vs, ps_key != 0, raw_state))
                     EnqueuePipeline(vs_key, ps_key, rect && !rect_vs, raw_state);

@@ -211,6 +211,7 @@ jobs:
             @('AMD FidelityFX / UniversalScalers-Vulkan', 'licenses/UniversalScalers-Vulkan-MIT.txt'),
             @('Intel CMAA2, Copyright Intel Corporation', 'licenses/Apache-2.0.txt'),
             @('Intel XeSS SDK 3.0.2', 'licenses/Intel-XeSS-ISSL.txt'),
+            @('Fast Adaptive AA (based on NVIDIA FXAA 3.11)', 'licenses/Fast-Adaptive-AA.txt'),
             @('shaderc', "$share/shaderc/copyright"),
             @('glslang', "$share/glslang/copyright"),
             @('SPIRV-Tools', "$share/spirv-tools/copyright"),
